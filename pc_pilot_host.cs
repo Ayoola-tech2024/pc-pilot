@@ -365,16 +365,23 @@ namespace PcPilotHost
         private System.Windows.Forms.Timer _waveTimer;
         private Rectangle _monitorBounds;
 
+        private int _hoverBtn = 0; // 0=none, 1=mute, 2=stop
+        private bool _muted = false;
+        public Action<string> OnButtonClick;
+
+        private Rectangle MuteRect { get { return new Rectangle(Width - 78, 14, 26, 26); } }
+        private Rectangle StopRect { get { return new Rectangle(Width - 46, 14, 26, 26); } }
+
         public HudPill()
         {
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Size = new System.Drawing.Size(430, 54);
+            Size = new System.Drawing.Size(486, 54);
             BackColor = Color.FromArgb(15, 23, 42);
             DoubleBuffered = true;
-            Opacity = 0.94;
+            Opacity = 0.95;
             _monitorBounds = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, Win32.GetSystemMetrics(Win32.SM_CXSCREEN), Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
             Location = new System.Drawing.Point(_monitorBounds.Right - Width - 22, _monitorBounds.Top + 18);
             _waveTimer = new System.Windows.Forms.Timer { Interval = 45 };
@@ -392,11 +399,22 @@ namespace PcPilotHost
             };
         }
 
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Win32.WS_EX_NOACTIVATE | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_TOPMOST;
+                return cp;
+            }
+        }
+
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
             int ex = Win32.GetWindowLong(Handle, Win32.GWL_EXSTYLE);
-            Win32.SetWindowLong(Handle, Win32.GWL_EXSTYLE, ex | Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE);
+            // Keep interactive (no WS_EX_TRANSPARENT) so Mute/Stop are clickable while WS_EX_NOACTIVATE prevents focus steal
+            Win32.SetWindowLong(Handle, Win32.GWL_EXSTYLE, (ex & ~Win32.WS_EX_TRANSPARENT) | Win32.WS_EX_LAYERED | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE);
             try { Win32.SetWindowDisplayAffinity(Handle, Win32.WDA_EXCLUDEFROMCAPTURE); } catch { }
             using (var gp = new GraphicsPath())
             {
@@ -416,6 +434,39 @@ namespace PcPilotHost
         }
 
         protected override bool ShowWithoutActivation { get { return true; } }
+
+        public void SetMuted(bool muted)
+        {
+            if (InvokeRequired) { try { BeginInvoke((Action)(() => SetMuted(muted))); } catch { } return; }
+            _muted = muted;
+            Invalidate();
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            int hit = MuteRect.Contains(e.Location) ? 1 : (StopRect.Contains(e.Location) ? 2 : 0);
+            if (hit != _hoverBtn)
+            {
+                _hoverBtn = hit;
+                Cursor = hit > 0 ? Cursors.Hand : Cursors.Default;
+                Invalidate();
+            }
+        }
+
+        protected override void OnMouseLeave(EventArgs e)
+        {
+            base.OnMouseLeave(e);
+            if (_hoverBtn != 0) { _hoverBtn = 0; Cursor = Cursors.Default; Invalidate(); }
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button != MouseButtons.Left) return;
+            if (MuteRect.Contains(e.Location) && OnButtonClick != null) OnButtonClick("mute");
+            else if (StopRect.Contains(e.Location) && OnButtonClick != null) OnButtonClick("stop");
+        }
 
         public void MoveToMonitor(Rectangle bounds)
         {
@@ -477,12 +528,12 @@ namespace PcPilotHost
             using (var bText = new SolidBrush(Color.FromArgb(148, 163, 184)))
             {
                 g.DrawString("PC Pilot v1.2  •  " + _state, fState, bState, 46, 8);
-                string disp = _text.Length > 39 ? _text.Substring(0, 36) + "..." : _text;
+                string disp = _text.Length > 38 ? _text.Substring(0, 35) + "..." : _text;
                 g.DrawString(disp, fText, bText, 46, 27);
             }
             // Rolling 14-bar audio waveform (cyan for mic input, violet for AI voice output)
             Color barColor = _isOutputLevel ? Color.FromArgb(192, 132, 252) : Color.FromArgb(34, 211, 238);
-            int wx = Width - 92;
+            int wx = Width - 156;
             int wyCenter = Height / 2;
             using (var barBrush = new SolidBrush(barColor))
             using (var idleBrush = new SolidBrush(Color.FromArgb(80, 148, 163, 184)))
@@ -496,6 +547,23 @@ namespace PcPilotHost
                     g.FillRectangle(v > 0.03f ? barBrush : idleBrush, bx, by, 3, bh);
                 }
             }
+            // Clickable Mute button
+            Rectangle mr = MuteRect;
+            Color mBg = _muted ? Color.FromArgb(190, 239, 68, 68) : (_hoverBtn == 1 ? Color.FromArgb(90, 56, 189, 248) : Color.FromArgb(45, 148, 163, 184));
+            using (var mb = new SolidBrush(mBg)) g.FillEllipse(mb, mr);
+            using (var mp = new Pen(_muted ? Color.White : Color.FromArgb(226, 232, 240), 1.7f))
+            {
+                g.DrawRectangle(mp, mr.X + 10, mr.Y + 6, 6, 9);
+                g.DrawArc(mp, mr.X + 8, mr.Y + 10, 10, 8, 0, 180);
+                g.DrawLine(mp, mr.X + 13, mr.Y + 18, mr.X + 13, mr.Y + 21);
+                if (_muted) g.DrawLine(mp, mr.X + 7, mr.Y + 20, mr.X + 19, mr.Y + 6);
+            }
+            // Clickable Stop button (instant audio barge-in / 2xEsc equivalent)
+            Rectangle sr = StopRect;
+            Color sBg = _hoverBtn == 2 ? Color.FromArgb(180, 248, 113, 113) : Color.FromArgb(45, 148, 163, 184);
+            using (var sb = new SolidBrush(sBg)) g.FillEllipse(sb, sr);
+            using (var sq = new SolidBrush(Color.FromArgb(241, 245, 249)))
+                g.FillRectangle(sq, sr.X + 9, sr.Y + 9, 8, 8);
         }
     }
 
@@ -779,19 +847,27 @@ namespace PcPilotHost
         private int _ticksLeft;
         private readonly int _ox, _oy;
         private readonly bool _hasArrow;
+        private readonly string _shape;
         private readonly System.Drawing.Point _arrowFrom;
         private System.Windows.Forms.Timer _timer;
 
-        public AnnotationForm(int x, int y, int w, int h, string label, int number, Color color, int ttlMs, bool hasArrow, int afx, int afy)
+        public AnnotationForm(int x, int y, int w, int h, string label, int number, Color color, int ttlMs, bool hasArrow, int afx, int afy, string shape)
         {
             _color = color;
             _label = label ?? "";
             _number = number;
+            _shape = (shape ?? "box").Trim().ToLowerInvariant();
+            if (_shape == "arrow" && !hasArrow)
+            {
+                hasArrow = true;
+                afx = x - 56;
+                afy = y - 42;
+            }
             _hasArrow = hasArrow;
-            int padTop = 34;
-            int padSide = 16;
-            int padRight = Math.Max(padSide, _label.Length * 7 + 44);
-            int padBottom = 22;
+            int padTop = 38;
+            int padSide = 20;
+            int padRight = Math.Max(padSide, _label.Length * 7 + 46);
+            int padBottom = 24;
 
             int minX = x - padSide;
             int minY = y - padTop;
@@ -861,17 +937,27 @@ namespace PcPilotHost
             g.SmoothingMode = SmoothingMode.AntiAlias;
             float fade = Math.Max(0f, Math.Min(1f, _alpha / 245f));
 
-            using (var pen = new Pen(Color.FromArgb((int)Math.Round(235 * fade), _color), 2.5f))
+            using (var pen = new Pen(Color.FromArgb((int)Math.Round(235 * fade), _color), 2.8f))
             {
-                pen.DashStyle = DashStyle.Dash;
-                g.DrawRectangle(pen, _box);
+                if (_shape == "circle")
+                {
+                    pen.DashStyle = DashStyle.Dash;
+                    Rectangle er = new Rectangle(_box.X - 6, _box.Y - 6, _box.Width + 12, _box.Height + 12);
+                    g.DrawEllipse(pen, er);
+                }
+                else if (_shape != "arrow")
+                {
+                    pen.DashStyle = DashStyle.Dash;
+                    g.DrawRectangle(pen, _box);
+                }
             }
 
             if (_hasArrow)
             {
                 System.Drawing.Point target = new System.Drawing.Point(_box.Left + _box.Width / 2, _box.Top + _box.Height / 2);
-                using (var ap = new Pen(Color.FromArgb((int)Math.Round(230 * fade), _color), 2.5f))
+                using (var ap = new Pen(Color.FromArgb((int)Math.Round(240 * fade), _color), 3.2f))
                 {
+                    ap.StartCap = LineCap.Round;
                     ap.EndCap = LineCap.ArrowAnchor;
                     g.DrawLine(ap, _arrowFrom, target);
                 }
@@ -980,6 +1066,21 @@ namespace PcPilotHost
             IndexStartMenuApps();
             System.Windows.Forms.Application.EnableVisualStyles();
             _hud = new HudPill();
+            _hud.OnButtonClick = (btn) => {
+                if (btn == "mute")
+                {
+                    _mic.Muted = !_mic.Muted;
+                    _hud.SetMuted(_mic.Muted);
+                    Out.Emit(new Dictionary<string, object> { { "type", "hotkey" }, { "name", "toggle_mute" }, { "muted", _mic.Muted } });
+                    _hud.SetStatus(_mic.Muted ? "Muted" : "Listening", _mic.Muted ? "Mic muted (F9 or click)" : "Mic active");
+                }
+                else if (btn == "stop")
+                {
+                    _spk.Clear();
+                    Out.Emit(new Dictionary<string, object> { { "type", "hotkey" }, { "name", "double_esc" } });
+                    _hud.SetStatus("Paused", "Stopped — speak to continue");
+                }
+            };
             _hud.Show();
 
             _hookProc = HookCallback;
@@ -1060,6 +1161,7 @@ namespace PcPilotHost
                 else if (vk == Win32.VK_F9)
                 {
                     _mic.Muted = !_mic.Muted;
+                    _hud.SetMuted(_mic.Muted);
                     Out.Emit(new Dictionary<string, object> { { "type", "hotkey" }, { "name", "toggle_mute" }, { "muted", _mic.Muted } });
                     _hud.SetStatus(_mic.Muted ? "Muted" : "Listening", _mic.Muted ? "Mic muted (F9 to unmute)" : "Mic active");
                 }
@@ -1106,7 +1208,13 @@ namespace PcPilotHost
                     case "level": _hud.SetLevel((float)GetDbl(cmd, "value", 0), GetStr(cmd, "source", "mic") == "out"); return;
                     case "out_level": _hud.SetLevel((float)GetDbl(cmd, "value", 0), true); return;
                     case "ghost_config": _ghostCursorEnabled = !GetStr(cmd, "enabled", "true").Equals("false", StringComparison.OrdinalIgnoreCase); return;
-                    case "mute": _mic.Muted = GetStr(cmd, "muted").Equals("true", StringComparison.OrdinalIgnoreCase); return;
+                    case "mute":
+                    {
+                        bool m = GetStr(cmd, "muted").Equals("true", StringComparison.OrdinalIgnoreCase);
+                        _mic.Muted = m;
+                        _hud.SetMuted(m);
+                        return;
+                    }
                     case "quit": ClearAnnotations(); _hud.BeginInvoke((Action)(() => _hud.Close())); return;
                     case "list_monitors": Reply(id, GetMonitorList()); return;
                     case "capture":
@@ -1136,6 +1244,8 @@ namespace PcPilotHost
                     case "system_info": Reply(id, GetSystemInfo()); return;
                     case "uia_find": Reply(id, UiaFind(GetStr(cmd, "query"))); return;
                     case "uia_list": Reply(id, UiaList(GetInt(cmd, "limit", 45))); return;
+                    case "uia_invoke": Reply(id, UiaInvoke(GetStr(cmd, "query"))); return;
+                    case "uia_set_value": Reply(id, UiaSetValue(GetStr(cmd, "query"), GetStr(cmd, "value", ""))); return;
                     case "highlight":
                         ShowHighlight(GetInt(cmd, "x"), GetInt(cmd, "y"), GetInt(cmd, "w"), GetInt(cmd, "h"), Color.FromArgb(34, 211, 238));
                         Reply(id, new Dictionary<string, object> { { "ok", true } });
@@ -1148,7 +1258,8 @@ namespace PcPilotHost
                         ShowAnnotation(
                             GetInt(cmd, "x"), GetInt(cmd, "y"), GetInt(cmd, "w", 60), GetInt(cmd, "h", 36),
                             GetStr(cmd, "label", ""), GetInt(cmd, "number", 0), col, ttl,
-                            hasArrow, GetInt(cmd, "arrowFromX", 0), GetInt(cmd, "arrowFromY", 0)
+                            hasArrow, GetInt(cmd, "arrowFromX", 0), GetInt(cmd, "arrowFromY", 0),
+                            GetStr(cmd, "shape", "box")
                         );
                         Reply(id, new Dictionary<string, object> { { "ok", true } });
                         return;
@@ -1405,12 +1516,12 @@ namespace PcPilotHost
             try { _hud.BeginInvoke((Action)(() => { new HighlightBox(x, y, w, h, color).Show(); })); } catch { }
         }
 
-        private static void ShowAnnotation(int x, int y, int w, int h, string label, int number, Color color, int ttlMs, bool hasArrow, int afx, int afy)
+        private static void ShowAnnotation(int x, int y, int w, int h, string label, int number, Color color, int ttlMs, bool hasArrow, int afx, int afy, string shape)
         {
             try
             {
                 _hud.BeginInvoke((Action)(() => {
-                    var form = new AnnotationForm(x, y, w, h, label, number, color, ttlMs, hasArrow, afx, afy);
+                    var form = new AnnotationForm(x, y, w, h, label, number, color, ttlMs, hasArrow, afx, afy, shape);
                     form.FormClosed += (s, e) => { _annotations.Remove(form); };
                     _annotations.Add(form);
                     form.Show();
@@ -1614,7 +1725,7 @@ namespace PcPilotHost
                             });
 
                             if (flash && idNum <= 25)
-                                ShowAnnotation(rx, ry, rw, rh, "", idNum, Color.FromArgb(34, 211, 238), 1600, false, 0, 0);
+                                ShowAnnotation(rx, ry, rw, rh, "", idNum, Color.FromArgb(34, 211, 238), 1600, false, 0, 0, "box");
                         }
                     }
                 }
@@ -2164,21 +2275,21 @@ namespace PcPilotHost
             return new Dictionary<string, object> { { "ok", true }, { "elements", items } };
         }
 
-        private static Dictionary<string, object> UiaFind(string query)
+        private static AutomationElement UiaFindElement(string query, out int bestScore, out Rect bestRect, out string bestName, out string bestType)
         {
-            if (string.IsNullOrWhiteSpace(query)) return new Dictionary<string, object> { { "ok", false }, { "found", false } };
+            bestScore = 0;
+            bestRect = Rect.Empty;
+            bestName = "";
+            bestType = "";
+            if (string.IsNullOrWhiteSpace(query)) return null;
             string qLow = query.Trim().ToLowerInvariant();
             try
             {
                 Rectangle vb = GetVirtualBounds();
                 var root = AutomationElement.FromHandle(Win32.GetForegroundWindow());
-                if (root == null) return new Dictionary<string, object> { { "ok", true }, { "found", false } };
+                if (root == null) return null;
 
                 AutomationElement best = null;
-                int bestScore = 0;
-                Rect bestRect = Rect.Empty;
-                string bestName = "", bestType = "";
-
                 var walker = TreeWalker.ControlViewWalker;
                 var queue = new Queue<AutomationElement>();
                 queue.Enqueue(root);
@@ -2219,20 +2330,90 @@ namespace PcPilotHost
                     }
                     catch { }
                 }
-                if (best != null && bestScore >= 70)
-                {
-                    return new Dictionary<string, object> {
-                        { "ok", true }, { "found", true },
-                        { "name", bestName }, { "type", bestType }, { "score", bestScore },
-                        { "x", (int)Math.Round(bestRect.Left) }, { "y", (int)Math.Round(bestRect.Top) },
-                        { "w", (int)Math.Round(bestRect.Width) }, { "h", (int)Math.Round(bestRect.Height) },
-                        { "cx", (int)Math.Round(bestRect.Left + bestRect.Width / 2) },
-                        { "cy", (int)Math.Round(bestRect.Top + bestRect.Height / 2) }
-                    };
-                }
+                return bestScore >= 70 ? best : null;
             }
-            catch { }
+            catch { return null; }
+        }
+
+        private static Dictionary<string, object> UiaFind(string query)
+        {
+            if (string.IsNullOrWhiteSpace(query)) return new Dictionary<string, object> { { "ok", false }, { "found", false } };
+            int bestScore; Rect bestRect; string bestName; string bestType;
+            AutomationElement best = UiaFindElement(query, out bestScore, out bestRect, out bestName, out bestType);
+            if (best != null)
+            {
+                return new Dictionary<string, object> {
+                    { "ok", true }, { "found", true },
+                    { "name", bestName }, { "type", bestType }, { "score", bestScore },
+                    { "x", (int)Math.Round(bestRect.Left) }, { "y", (int)Math.Round(bestRect.Top) },
+                    { "w", (int)Math.Round(bestRect.Width) }, { "h", (int)Math.Round(bestRect.Height) },
+                    { "cx", (int)Math.Round(bestRect.Left + bestRect.Width / 2) },
+                    { "cy", (int)Math.Round(bestRect.Top + bestRect.Height / 2) }
+                };
+            }
             return new Dictionary<string, object> { { "ok", true }, { "found", false } };
+        }
+
+        private static Dictionary<string, object> UiaInvoke(string query)
+        {
+            int bestScore; Rect bestRect; string bestName; string bestType;
+            AutomationElement el = UiaFindElement(query, out bestScore, out bestRect, out bestName, out bestType);
+            if (el == null) return new Dictionary<string, object> { { "ok", false }, { "error", "UIA element not found: " + query } };
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(InvokePattern.Pattern, out pat))
+                {
+                    ((InvokePattern)pat).Invoke();
+                    return new Dictionary<string, object> { { "ok", true }, { "pattern", "InvokePattern" }, { "name", bestName }, { "type", bestType }, { "cursorStolen", false } };
+                }
+                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                {
+                    ((TogglePattern)pat).Toggle();
+                    return new Dictionary<string, object> { { "ok", true }, { "pattern", "TogglePattern" }, { "name", bestName }, { "type", bestType }, { "cursorStolen", false } };
+                }
+                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                {
+                    ((SelectionItemPattern)pat).Select();
+                    return new Dictionary<string, object> { { "ok", true }, { "pattern", "SelectionItemPattern" }, { "name", bestName }, { "type", bestType }, { "cursorStolen", false } };
+                }
+                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                {
+                    var ec = (ExpandCollapsePattern)pat;
+                    if (ec.Current.ExpandCollapseState == ExpandCollapseState.Expanded) ec.Collapse();
+                    else ec.Expand();
+                    return new Dictionary<string, object> { { "ok", true }, { "pattern", "ExpandCollapsePattern" }, { "name", bestName }, { "type", bestType }, { "cursorStolen", false } };
+                }
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Control '" + bestName + "' does not support Invoke/Toggle/Select/Expand pattern." }, { "name", bestName }, { "type", bestType } };
+            }
+            catch (Exception ex)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message }, { "name", bestName } };
+            }
+        }
+
+        private static Dictionary<string, object> UiaSetValue(string query, string value)
+        {
+            int bestScore; Rect bestRect; string bestName; string bestType;
+            AutomationElement el = UiaFindElement(query, out bestScore, out bestRect, out bestName, out bestType);
+            if (el == null) return new Dictionary<string, object> { { "ok", false }, { "error", "UIA input not found: " + query } };
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(ValuePattern.Pattern, out pat))
+                {
+                    var vp = (ValuePattern)pat;
+                    if (vp.Current.IsReadOnly)
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "Control '" + bestName + "' is read-only." } };
+                    vp.SetValue(value ?? "");
+                    return new Dictionary<string, object> { { "ok", true }, { "pattern", "ValuePattern" }, { "name", bestName }, { "type", bestType }, { "cursorStolen", false } };
+                }
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Control '" + bestName + "' does not support ValuePattern." }, { "name", bestName }, { "type", bestType } };
+            }
+            catch (Exception ex)
+            {
+                return new Dictionary<string, object> { { "ok", false }, { "error", ex.Message }, { "name", bestName } };
+            }
         }
 
         private static void TypeUnicode(string text)

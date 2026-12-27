@@ -16,8 +16,8 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 | --- | --- | --- |
 | **Dependencies** | **0 npm packages, 0 Python/pip** (Node 22 + built-in `csc.exe`) | Heavy Python venv, Playwright, OpenCV |
 | **Native helper size** | **~88 KB release zip** (`pc_pilot_host.exe` 73 KB + GUI setup 15.5 KB) | Hundreds of MB |
-| **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD, Guide annotations, click ripple | None / raw mouse jump |
-| **Click grounding** | **4-tier:** UIA (`~50 ms`, `0 px`) -> SoM tags -> Vision -> `460x300` Zoom Crop -> Offline OCR | Single vision pass |
+| **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD w/ clickable Mute & Stop, Guide arrows/circles/boxes, click ripple | None / raw mouse jump |
+| **Click grounding** | **4-tier:** UIA (`~50 ms`, `0 px`, + cursor-free `InvokePattern`/`ValuePattern`) -> SoM tags -> Vision -> `460x300` Zoom Crop -> Offline OCR | Single vision pass |
 | **HUD privacy** | `WDA_EXCLUDEFROMCAPTURE` (overlays never pollute screenshots) | Overlays block vision |
 | **Multi-monitor / DPI** | Per-Monitor DPI v2 + virtual desktop & negative coords | Often primary-only |
 | **Auto-verify** | Pre/post `LockBits` luminance diff + window delta after every click | Blindly assumes click worked |
@@ -27,12 +27,13 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 ## What's New in v1.2.0
 
 - **Ghost Cursor + Bezier Trail** — glowing vector AI pointer glides along a smooth cubic Bezier arc with a fading ribbon trail (and `point_at` never steals your real mouse).
-- **14-Bar Rolling Waveform HUD** — cyan bars for your mic input, violet bars for AI voice output, automatically docked on your active monitor.
-- **Guide Annotations (`annotate_screen`)** — numbered callout badges, dashed boxes, and labels to visually teach you where to click without touching your mouse.
+- **14-Bar Rolling Waveform HUD + Clickable Controls** — cyan bars for your mic input, violet bars for AI voice output, plus non-focus-stealing **Mute** and **Stop** buttons docked on your active monitor.
+- **Guide Annotations (`annotate_screen`)** — numbered callout badges with **box**, **circle**, or **arrow** shapes to visually teach you where to click without touching your mouse.
 - **Set-of-Marks (`som_screen` + `click_mark`)** — draws crisp numbered tags on interactive UIA controls for instant `0 px` 1-shot clicking.
+- **Cursor-Free UIA Patterns (`uia_action`)** — `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, and `ValuePattern` without stealing your mouse cursor.
 - **Per-Monitor DPI v2 & Multi-Monitor** — `list_monitors`, negative secondary-monitor coordinates, and accurate mixed-DPI scaling (`100%`, `125%`, `150%`, `200%`).
 - **Post-Click Auto-Verify** — fast `LockBits` luminance diff + foreground window check catches missed clicks before the model hallucinates success.
-- **Action Batching (`batch_actions`)** — execute keyboard/window sequences in one turn with a single post-batch screenshot.
+- **Action Batching (`batch_actions`)** — execute keyboard/window/UIA sequences in one turn with a single post-batch screenshot.
 - **Offline Windows OCR (`read_screen_text`)** — zero-dependency built-in Windows 10/11 WinRT OCR (0 API tokens) that also acts as a fallback click locator for canvas/Electron/remote apps.
 
 ## Requirements
@@ -98,6 +99,7 @@ pc-pilot/
 ├── .github/workflows/ # Automated Windows CI build (csc.exe + Node 22) & release packaging
 ├── .env.example       # Template for optional config
 ├── CONTRIBUTING.md    # How to contribute & C# 5 build constraints
+├── SECURITY.md        # Key storage, safety guardrails & reporting
 └── package.json       # Metadata (zero dependencies)
 ```
 
@@ -106,6 +108,7 @@ pc-pilot/
 - Your API key is stored locally outside the repo in `%USERPROFILE%\.config\pc-pilot\env` with user-only NTFS permissions.
 - Blind `Alt+F4` and `2xEsc` tool calls are blocked in code — closing apps uses surgical `WM_CLOSE` via `close_window`, and closing PC Pilot itself uses `quit_self`.
 - PC Pilot asks for spoken confirmation before destructive or irreversible actions (deleting files, sending messages/emails, locking PC, payments, passwords).
+- See [SECURITY.md](SECURITY.md) for full details and vulnerability reporting.
 
 ## License
 

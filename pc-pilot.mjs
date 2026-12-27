@@ -104,18 +104,32 @@ const TOOLS = [
   },
   {
     name: "annotate_screen",
-    description: "Draw a persistent Guide annotation (numbered badge + dashed highlight box + callout label) on a UI element to visually guide the user WITHOUT clicking. Set clear=true to dismiss all annotations.",
+    description: "Draw a persistent Guide annotation (numbered badge + box, circle, or arrow + callout label) on a UI element to visually guide the user WITHOUT moving the mouse or clicking. Set clear=true to dismiss all annotations.",
     parameters: {
       type: "OBJECT",
       properties: {
         target: { type: "STRING", description: "Element to annotate." },
         label: { type: "STRING", description: "Short callout text shown next to the badge." },
         number: { type: "NUMBER", description: "Optional step number badge (1, 2, 3...)." },
+        shape: { type: "STRING", description: "Guide shape: 'box' (default), 'circle', or 'arrow'." },
         color: { type: "STRING", description: "cyan, purple, amber, green, or red." },
         ttlMs: { type: "NUMBER", description: "Duration in ms (default 4500, max 30000)." },
         clear: { type: "BOOLEAN", description: "If true, clears all active screen annotations immediately." },
         monitor: { type: "STRING" },
       },
+    },
+  },
+  {
+    name: "uia_action",
+    description: "Interact with a native Windows UI control WITHOUT moving or stealing the user's cursor! mode='invoke' uses Invoke/Toggle/SelectionItem/ExpandCollapsePattern; mode='set_value' uses ValuePattern.SetValue.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        query: { type: "STRING", description: "Exact or partial control name on the active window." },
+        mode: { type: "STRING", description: "'invoke' (default) or 'set_value'." },
+        value: { type: "STRING", description: "Text value when mode='set_value'." },
+      },
+      required: ["query"],
     },
   },
   {
@@ -742,7 +756,7 @@ function recordAction(name, args, result) {
 }
 
 const BATCH_ALLOWED = new Set([
-  "focus_window", "open_app", "click_target", "click_mark", "type_text", "paste_text",
+  "focus_window", "open_app", "click_target", "click_mark", "uia_action", "type_text", "paste_text",
   "press_key", "scroll", "wait", "system_control", "close_window", "minimize_window", "maximize_window",
 ]);
 
@@ -825,12 +839,25 @@ async function executeTool(call, inBatch = false) {
           x: loc.rx, y: loc.ry, w: loc.rw, h: loc.rh,
           label: String(args.label || args.target || "").slice(0, 36),
           number: Number(args.number || 0),
+          shape: String(args.shape || "box"),
           color: String(args.color || "cyan"),
           ttlMs: Number(args.ttlMs || 4500),
         });
         result.locator = loc.source;
         result.target = loc.label;
       }
+    }
+  } else if (name === "uia_action") {
+    const mode = String(args.mode || "invoke").toLowerCase();
+    const query = String(args.query || "").trim();
+    if (!query) {
+      result = { ok: false, error: "Provide 'query' control name." };
+    } else if (mode === "set_value") {
+      result = await callHost("uia_set_value", { query, value: String(args.value || "") });
+      await captureAndShare(250, 74, mon);
+    } else {
+      result = await callHost("uia_invoke", { query });
+      await captureAndShare(300, 74, mon);
     }
   } else if (name === "read_screen_text") {
     const ocr = await callHost("ocr", { monitor: mon, query: String(args.query || "") }, 15000);

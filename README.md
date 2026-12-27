@@ -24,21 +24,24 @@ Talk naturally to control your PC — open any app, switch windows, search files
 - A **Gemini API key** with Live API access — https://aistudio.google.com/apikey
 - Working microphone & speakers/headphones
 
-## Quick Setup (30 seconds)
+## Quick Setup (Double-click — No Git Required!)
+
+1. Install **Node.js 22+** (if you don't already have it) from https://nodejs.org/.
+2. Download **`PC-Pilot-v1.0.0-win-x64.zip`** from the [Latest Release](https://github.com/Ayoola-tech2024/pc-pilot/releases/latest) and **extract the whole folder**.
+3. Double-click **`PC-Pilot-Setup.exe`**.
+   - Paste your [Gemini API key](https://aistudio.google.com/apikey) (hidden input, saved privately to `%USERPROFILE%\.config\pc-pilot\env` with user-only permissions).
+   - Pick your preferred browser & voice.
+   - Click **`Save & Launch PC Pilot`** — it creates the **`PC Pilot Live Voice`** Desktop shortcut and starts immediately!
+
+*(From then on, just double-click **`PC Pilot Live Voice`** on your Desktop.)*
+
+### Or set up from source (developers)
 
 ```powershell
 git clone https://github.com/Ayoola-tech2024/pc-pilot.git
 cd pc-pilot
 powershell -ExecutionPolicy Bypass -File .\setup.ps1
 ```
-
-`setup.ps1` will:
-1. Verify Node.js and Windows' built-in `csc.exe` compiler.
-2. Compile `pc_pilot_host.exe` (`~40 KB`).
-3. Ask for your `GEMINI_API_KEY` (masked input) and save it privately to `%USERPROFILE%\.config\pc-pilot\env` with user-only NTFS permissions (**never** committed to git).
-4. Create a **`PC Pilot Live Voice`** shortcut right on your Desktop.
-
-Double-click **`PC Pilot Live Voice`** on your Desktop and start talking!
 
 ## Controls
 

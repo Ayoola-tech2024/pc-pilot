@@ -19,10 +19,10 @@ if (-not (Test-Path $exe)) {
 }
 
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "  PC Pilot Live Voice  (Gemini 4 Live + UIA + Zoom)" -ForegroundColor White
+Write-Host "  PC Pilot v1.1  (Live Vision + UIA + Zoom + Safe Controls)" -ForegroundColor White
 Write-Host "=========================================================" -ForegroundColor Cyan
 Write-Host "  Speak naturally (or type a command here)!" -ForegroundColor Green
-Write-Host "  F8 = Echo Guard (speaker/headphones) | F9 = Mute | 2xEsc = Stop" -ForegroundColor DarkGray
+Write-Host "  F7 = Live Vision | F8 = Echo Guard | F9 = Mute | 2xEsc = Stop" -ForegroundColor DarkGray
 Write-Host "  quit = Exit" -ForegroundColor DarkGray
 Write-Host ""
 

@@ -21,9 +21,17 @@ namespace PcPilotHost
         public const int WH_KEYBOARD_LL = 13;
         public const int WM_KEYDOWN = 0x0100;
         public const int WM_SYSKEYDOWN = 0x0104;
+        public const int WM_CLOSE = 0x0010;
         public const int VK_ESCAPE = 0x1B;
+        public const int VK_F7 = 0x76;
         public const int VK_F8 = 0x77;
         public const int VK_F9 = 0x78;
+        public const int VK_VOLUME_MUTE = 0xAD;
+        public const int VK_VOLUME_DOWN = 0xAE;
+        public const int VK_VOLUME_UP = 0xAF;
+        public const int VK_MEDIA_NEXT_TRACK = 0xB0;
+        public const int VK_MEDIA_PREV_TRACK = 0xB1;
+        public const int VK_MEDIA_PLAY_PAUSE = 0xB3;
 
         public const int GWL_EXSTYLE = -20;
         public const int WS_EX_LAYERED = 0x80000;
@@ -34,6 +42,8 @@ namespace PcPilotHost
         public const uint WDA_EXCLUDEFROMCAPTURE = 0x00000011;
 
         public const int SW_RESTORE = 9;
+        public const int SW_MINIMIZE = 6;
+        public const int SW_MAXIMIZE = 3;
         public const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
         public const uint MOUSEEVENTF_LEFTUP = 0x0004;
         public const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
@@ -69,6 +79,8 @@ namespace PcPilotHost
         [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
+        [DllImport("user32.dll")] public static extern bool LockWorkStation();
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
@@ -378,7 +390,7 @@ namespace PcPilotHost
             using (var bState = new SolidBrush(Color.FromArgb(226, 232, 240)))
             using (var bText = new SolidBrush(Color.FromArgb(148, 163, 184)))
             {
-                g.DrawString("PC Pilot  •  " + _state, fState, bState, 44, 7);
+                g.DrawString("PC Pilot v1.1  •  " + _state, fState, bState, 44, 7);
                 string disp = _text.Length > 45 ? _text.Substring(0, 42) + "..." : _text;
                 g.DrawString(disp, fText, bText, 44, 25);
             }
@@ -486,6 +498,8 @@ namespace PcPilotHost
         private static IntPtr _hook = IntPtr.Zero;
         private static Win32.LowLevelKeyboardProc _hookProc;
         private static long _lastEscTicks = 0;
+        private static long _lastDoubleEscFireTicks = 0;
+        private static byte[] _lastThumbHash = null;
         private static readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         private static readonly List<KeyValuePair<string, string>> _startApps = new List<KeyValuePair<string, string>>();
         private static int _selfPid = Process.GetCurrentProcess().Id;
@@ -583,16 +597,30 @@ namespace PcPilotHost
             if (nCode >= 0 && (wParam == (IntPtr)Win32.WM_KEYDOWN || wParam == (IntPtr)Win32.WM_SYSKEYDOWN))
             {
                 int vk = Marshal.ReadInt32(lParam);
+                int flags = Marshal.ReadInt32(lParam, 8);
+                bool isRepeat = (flags & 0x01) != 0 && false; // handled via cooldown below
                 if (vk == Win32.VK_ESCAPE)
                 {
                     long now = DateTime.UtcNow.Ticks;
-                    if (_lastEscTicks > 0 && (now - _lastEscTicks) < TimeSpan.FromMilliseconds(450).Ticks)
+                    // Cooldown prevents key-repeat spam from firing 8x in a row
+                    if ((now - _lastDoubleEscFireTicks) > TimeSpan.FromMilliseconds(700).Ticks)
                     {
-                        _lastEscTicks = 0;
-                        _spk.Clear();
-                        Out.Emit(new Dictionary<string, object> { { "type", "hotkey" }, { "name", "double_esc" } });
+                        if (_lastEscTicks > 0 && (now - _lastEscTicks) < TimeSpan.FromMilliseconds(450).Ticks && (now - _lastEscTicks) > TimeSpan.FromMilliseconds(60).Ticks)
+                        {
+                            _lastEscTicks = 0;
+                            _lastDoubleEscFireTicks = now;
+                            _spk.Clear();
+                            Out.Emit(new Dictionary<string, object> { { "type", "hotkey" }, { "name", "double_esc" } });
+                        }
+                        else if (_lastEscTicks == 0 || (now - _lastEscTicks) >= TimeSpan.FromMilliseconds(450).Ticks)
+                        {
+                            _lastEscTicks = now;
+                        }
                     }
-                    else _lastEscTicks = now;
+                }
+                else if (vk == Win32.VK_F7)
+                {
+                    Out.Emit(new Dictionary<string, object> { { "type", "hotkey" }, { "name", "toggle_live_vision" } });
                 }
                 else if (vk == Win32.VK_F9)
                 {
@@ -644,12 +672,22 @@ namespace PcPilotHost
                     case "mute": _mic.Muted = GetStr(cmd, "muted").Equals("true", StringComparison.OrdinalIgnoreCase); return;
                     case "quit": _hud.BeginInvoke((Action)(() => _hud.Close())); return;
                     case "capture": Reply(id, CaptureRegion(0, 0, 0, 0, GetInt(cmd, "maxWidth", 1280), GetInt(cmd, "quality", 78))); return;
+                    case "capture_if_changed": Reply(id, CaptureIfChanged(GetInt(cmd, "maxWidth", 1024), GetInt(cmd, "quality", 62), GetInt(cmd, "threshold", 7))); return;
                     case "crop_capture": Reply(id, CaptureRegion(GetInt(cmd, "x"), GetInt(cmd, "y"), GetInt(cmd, "w"), GetInt(cmd, "h"), GetInt(cmd, "maxWidth", 960), GetInt(cmd, "quality", 86))); return;
                     case "active_window": Reply(id, GetActiveWindowInfo()); return;
                     case "list_windows": Reply(id, ListWindows()); return;
                     case "focus_window": Reply(id, FocusWindow(GetStr(cmd, "query"))); return;
+                    case "close_window": Reply(id, WindowAction(GetStr(cmd, "query"), "close")); return;
+                    case "minimize_window": Reply(id, WindowAction(GetStr(cmd, "query"), "minimize")); return;
+                    case "maximize_window": Reply(id, WindowAction(GetStr(cmd, "query"), "maximize")); return;
                     case "open_app": Reply(id, OpenApp(GetStr(cmd, "app"))); return;
                     case "search_files": Reply(id, SearchFiles(GetStr(cmd, "query"))); return;
+                    case "get_clipboard": Reply(id, GetClipboardText()); return;
+                    case "set_clipboard": Reply(id, SetClipboardText(GetStr(cmd, "text"))); return;
+                    case "paste_text": Reply(id, PasteText(GetStr(cmd, "text"), GetStr(cmd, "pressEnter").Equals("true", StringComparison.OrdinalIgnoreCase))); return;
+                    case "system_control": Reply(id, SystemControl(GetStr(cmd, "action"))); return;
+                    case "save_screenshot": Reply(id, SaveScreenshot()); return;
+                    case "system_info": Reply(id, GetSystemInfo()); return;
                     case "uia_find": Reply(id, UiaFind(GetStr(cmd, "query"))); return;
                     case "uia_list": Reply(id, UiaList(GetInt(cmd, "limit", 45))); return;
                     case "highlight":
@@ -853,6 +891,197 @@ namespace PcPilotHost
         private static Dictionary<string, object> ListWindows()
         {
             return new Dictionary<string, object> { { "ok", true }, { "windows", EnumTopWindows() } };
+        }
+
+        private static Dictionary<string, object> CaptureIfChanged(int maxWidth, int quality, int threshold)
+        {
+            int sw = Win32.GetSystemMetrics(Win32.SM_CXSCREEN), sh = Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
+            using (var full = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(full))
+                    g.CopyFromScreen(0, 0, 0, 0, new System.Drawing.Size(sw, sh), CopyPixelOperation.SourceCopy);
+
+                // Compute 32x18 luminance fingerprint to detect real screen changes cheaply
+                const int tw = 32, th = 18;
+                byte[] thumb = new byte[tw * th];
+                using (var small = new Bitmap(tw, th, PixelFormat.Format24bppRgb))
+                {
+                    using (var gs = Graphics.FromImage(small))
+                    {
+                        gs.InterpolationMode = InterpolationMode.Bilinear;
+                        gs.DrawImage(full, 0, 0, tw, th);
+                    }
+                    int idx = 0;
+                    for (int y = 0; y < th; y++)
+                        for (int x = 0; x < tw; x++)
+                        {
+                            Color c = small.GetPixel(x, y);
+                            thumb[idx++] = (byte)((c.R * 3 + c.G * 6 + c.B) / 10);
+                        }
+                }
+
+                double avgDiff = 999.0;
+                if (_lastThumbHash != null && _lastThumbHash.Length == thumb.Length)
+                {
+                    long sum = 0;
+                    for (int i = 0; i < thumb.Length; i++) sum += Math.Abs(thumb[i] - _lastThumbHash[i]);
+                    avgDiff = (double)sum / thumb.Length;
+                }
+                if (avgDiff < threshold)
+                    return new Dictionary<string, object> { { "ok", true }, { "changed", false }, { "diff", Math.Round(avgDiff, 1) } };
+
+                _lastThumbHash = thumb;
+                double scale = sw > maxWidth ? (double)maxWidth / sw : 1.0;
+                int rw = (int)Math.Round(sw * scale), rh = (int)Math.Round(sh * scale);
+                using (var target = new Bitmap(rw, rh, PixelFormat.Format24bppRgb))
+                {
+                    using (var g2 = Graphics.FromImage(target))
+                    {
+                        g2.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g2.DrawImage(full, 0, 0, rw, rh);
+                    }
+                    ImageCodecInfo jpg = ImageCodecInfo.GetImageEncoders().First(c => c.MimeType == "image/jpeg");
+                    var ep = new EncoderParameters(1);
+                    ep.Param[0] = new EncoderParameter(System.Drawing.Imaging.Encoder.Quality, (long)quality);
+                    using (var ms = new MemoryStream())
+                    {
+                        target.Save(ms, jpg, ep);
+                        var info = GetActiveWindowInfo();
+                        return new Dictionary<string, object> {
+                            { "ok", true }, { "changed", true }, { "diff", Math.Round(avgDiff, 1) },
+                            { "data", Convert.ToBase64String(ms.ToArray()) },
+                            { "activeWindow", info["title"] }, { "activeProcess", info["process"] }
+                        };
+                    }
+                }
+            }
+        }
+
+        private static Dictionary<string, object> WindowAction(string query, string action)
+        {
+            if (string.IsNullOrWhiteSpace(query))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "You must specify which window/app to " + action } };
+            string q = query.Trim().ToLowerInvariant();
+            if (q == "self" || q == "pc pilot" || q == "pcpilot" || q == "yourself" || q == "pc pilot live voice")
+                return new Dictionary<string, object> { { "ok", false }, { "error", "To close PC Pilot itself, call quit_self instead of close_window." } };
+
+            var wins = EnumTopWindows();
+            var matches = wins.Where(w =>
+                w["title"].ToString().ToLowerInvariant().Contains(q) ||
+                w["process"].ToString().ToLowerInvariant().Contains(q)).ToList();
+
+            // Never accidentally close Antigravity or PC Pilot terminal unless explicitly named!
+            if (matches.Count == 0)
+                return new Dictionary<string, object> { { "ok", false }, { "error", "No open window matching: " + query }, { "openWindows", wins.Take(8).Select(w => w["process"] + ": " + w["title"]).ToList() } };
+
+            if (matches.Count > 1 && action == "close")
+            {
+                // Prefer exact process name match first
+                var exactProc = matches.Where(w => w["process"].ToString().ToLowerInvariant() == q).ToList();
+                if (exactProc.Count == 1) matches = exactProc;
+                else
+                {
+                    return new Dictionary<string, object> {
+                        { "ok", false },
+                        { "error", "Multiple windows matched '" + query + "'. Specify a more exact title." },
+                        { "matches", matches.Select(w => w["process"] + ": " + w["title"]).ToList() }
+                    };
+                }
+            }
+
+            var target = matches[0];
+            IntPtr h = new IntPtr(Convert.ToInt64(target["hwnd"]));
+            if (action == "close") Win32.PostMessage(h, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+            else if (action == "minimize") Win32.ShowWindow(h, Win32.SW_MINIMIZE);
+            else if (action == "maximize") Win32.ShowWindow(h, Win32.SW_MAXIMIZE);
+            Thread.Sleep(250);
+            return new Dictionary<string, object> {
+                { "ok", true }, { "action", action },
+                { "title", target["title"] }, { "process", target["process"] }
+            };
+        }
+
+        private static Dictionary<string, object> GetClipboardText()
+        {
+            string txt = "";
+            var t = new Thread(() => { try { if (System.Windows.Forms.Clipboard.ContainsText()) txt = System.Windows.Forms.Clipboard.GetText(); } catch { } });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start(); t.Join(1500);
+            return new Dictionary<string, object> { { "ok", true }, { "text", txt.Length > 4000 ? txt.Substring(0, 4000) : txt }, { "length", txt.Length } };
+        }
+
+        private static Dictionary<string, object> SetClipboardText(string text)
+        {
+            bool ok = false;
+            var t = new Thread(() => { try { System.Windows.Forms.Clipboard.SetText(text ?? ""); ok = true; } catch { } });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start(); t.Join(1500);
+            return new Dictionary<string, object> { { "ok", ok }, { "length", (text ?? "").Length } };
+        }
+
+        private static Dictionary<string, object> PasteText(string text, bool pressEnter)
+        {
+            var r = SetClipboardText(text);
+            if (!Convert.ToBoolean(r["ok"])) return r;
+            Thread.Sleep(50);
+            PressCombo("Ctrl+V");
+            if (pressEnter) { Thread.Sleep(50); PressCombo("Enter"); }
+            return new Dictionary<string, object> { { "ok", true }, { "length", (text ?? "").Length }, { "method", "clipboard_paste" } };
+        }
+
+        private static void TapVk(ushort vk)
+        {
+            int sz = Marshal.SizeOf(typeof(Win32.INPUT));
+            var inputs = new Win32.INPUT[2];
+            inputs[0] = new Win32.INPUT { type = Win32.INPUT_KEYBOARD, U = new Win32.InputUnion { ki = new Win32.KEYBDINPUT { wVk = vk } } };
+            inputs[1] = new Win32.INPUT { type = Win32.INPUT_KEYBOARD, U = new Win32.InputUnion { ki = new Win32.KEYBDINPUT { wVk = vk, dwFlags = Win32.KEYEVENTF_KEYUP } } };
+            Win32.SendInput(2, inputs, sz);
+        }
+
+        private static Dictionary<string, object> SystemControl(string action)
+        {
+            string a = (action ?? "").Trim().ToLowerInvariant();
+            switch (a)
+            {
+                case "volume_up": for (int i = 0; i < 4; i++) TapVk(Win32.VK_VOLUME_UP); break;
+                case "volume_down": for (int i = 0; i < 4; i++) TapVk(Win32.VK_VOLUME_DOWN); break;
+                case "mute_audio": TapVk(Win32.VK_VOLUME_MUTE); break;
+                case "play_pause": TapVk(Win32.VK_MEDIA_PLAY_PAUSE); break;
+                case "next_track": TapVk(Win32.VK_MEDIA_NEXT_TRACK); break;
+                case "prev_track": TapVk(Win32.VK_MEDIA_PREV_TRACK); break;
+                case "show_desktop": PressCombo("Win+D"); break;
+                case "lock_pc": Win32.LockWorkStation(); break;
+                default: return new Dictionary<string, object> { { "ok", false }, { "error", "Unknown system_control action: " + action } };
+            }
+            return new Dictionary<string, object> { { "ok", true }, { "action", a } };
+        }
+
+        private static Dictionary<string, object> SaveScreenshot()
+        {
+            string picDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyPictures), "PC Pilot");
+            Directory.CreateDirectory(picDir);
+            string file = Path.Combine(picDir, "capture-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".png");
+            int sw = Win32.GetSystemMetrics(Win32.SM_CXSCREEN), sh = Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
+            using (var bmp = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(bmp)) g.CopyFromScreen(0, 0, 0, 0, new System.Drawing.Size(sw, sh), CopyPixelOperation.SourceCopy);
+                bmp.Save(file, ImageFormat.Png);
+            }
+            return new Dictionary<string, object> { { "ok", true }, { "path", file } };
+        }
+
+        private static Dictionary<string, object> GetSystemInfo()
+        {
+            var ps = SystemInformation.PowerStatus;
+            int batt = (int)Math.Round(ps.BatteryLifePercent * 100);
+            bool charging = ps.PowerLineStatus == PowerLineStatus.Online;
+            return new Dictionary<string, object> {
+                { "ok", true },
+                { "localTime", DateTime.Now.ToString("dddd, MMM d yyyy h:mm tt") },
+                { "batteryPercent", batt >= 0 && batt <= 100 ? (object)batt : "N/A" },
+                { "charging", charging },
+                { "screen", Win32.GetSystemMetrics(Win32.SM_CXSCREEN) + "x" + Win32.GetSystemMetrics(Win32.SM_CYSCREEN) }
+            };
         }
 
         private static Dictionary<string, object> FocusWindow(string query)

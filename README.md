@@ -1,41 +1,69 @@
 # PC Pilot
 
-A tiny, zero-dependency **Windows live voice + vision desktop assistant** powered by **Gemini 4 Live**, native **Windows UI Automation**, and **two-pass zoom-crop click grounding**.
+[![Build Windows](https://github.com/Ayoola-tech2024/pc-pilot/actions/workflows/build.yml/badge.svg)](https://github.com/Ayoola-tech2024/pc-pilot/actions/workflows/build.yml)
+[![Latest Release](https://img.shields.io/github/v/release/Ayoola-tech2024/pc-pilot?color=0ea5e9)](https://github.com/Ayoola-tech2024/pc-pilot/releases/latest)
+[![Platform](https://img.shields.io/badge/Windows-10%20%7C%2011%20x64-0078d4)](https://github.com/Ayoola-tech2024/pc-pilot/releases/latest)
+[![Dependencies](https://img.shields.io/badge/npm%20%2F%20pip%20deps-0-22c55e)](#why-pc-pilot)
+[![License: MIT](https://img.shields.io/badge/License-MIT-slate)](LICENSE)
 
-Talk naturally to control your PC â€” open any app, switch windows, search files, click accurately, type, scroll, and plan multi-step tasks with a live floating HUD pill and smooth animated cursor.
+A tiny, zero-dependency **Windows live voice + vision desktop assistant** powered by **Gemini 4 Live**, native **Windows UI Automation**, **Set-of-Marks (SoM)** tags, **ghost cursor visual presence**, and **offline Windows OCR**.
+
+Talk naturally to control your PC — open apps, switch windows, search files, click accurately across multiple mixed-DPI monitors, batch multi-step workflows, and get guided callouts with a floating waveform HUD pill.
 
 ## Why PC Pilot?
 
-- **Zero npm packages & zero Python needed** â€” just Node.js (`v22+`) + Windows' built-in C# compiler (`csc.exe`).
-- **40 KB native Windows helper** (`pc_pilot_host.exe`) for real-time `16 kHz` mic capture, `24 kHz` speaker playback with instant barge-in, DPI-aware HUD-excluded screen capture (`WDA_EXCLUDEFROMCAPTURE`), UI Automation, smooth cursor glide + click ripple, target lock-on highlight box, and Unicode `SendInput` typing.
-- **3-Tier Precision Clicking**:
-  1. **Native Windows UI Automation** (`~50 ms`, `0 px` error) when a control has a matching text label.
-  2. **Dedicated vision grounder** (`gemini-3.1-flash-lite`, `~1.0â€“1.3 s`) on a fresh screenshot right before every click.
-  3. **Auto high-res zoom crop** for small/dense icons and buttons.
-- **Multi-step planner** (`think_and_plan`) that inspects your screen, open windows, and visible UI controls before tricky tasks.
-- **No annoying mouse-bump kills** â€” moving your mouse will NOT crash or pause your session.
-- **Acoustic echo guard (`F8`)** so laptop speakers don't make it talk to itself, plus `F9` mute and double-`Esc` instant audio stop.
-- **Auto-indexes all installed Start Menu apps** on startup.
+| Feature | PC Pilot v1.2 | Cloud / Python Agents |
+| --- | --- | --- |
+| **Dependencies** | **0 npm packages, 0 Python/pip** (Node 22 + built-in `csc.exe`) | Heavy Python venv, Playwright, OpenCV |
+| **Native helper size** | **~96 KB release zip** (`pc_pilot_host.exe` 82 KB + GUI setup 15.5 KB) | Hundreds of MB |
+| **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD w/ clickable Mute & Stop, Guide arrows/circles/boxes, click ripple | None / raw mouse jump |
+| **Click grounding** | **4-tier:** UIA (`~50 ms`, `0 px`, + cursor-free `InvokePattern`/`ValuePattern`) -> SoM tags -> Vision -> `460x300` Zoom Crop -> Offline OCR | Single vision pass |
+| **HUD privacy** | `WDA_EXCLUDEFROMCAPTURE` (overlays never pollute screenshots) | Overlays block vision |
+| **Multi-monitor / DPI** | Per-Monitor DPI v2 + virtual desktop & negative coords | Often primary-only |
+| **Auto-verify** | Pre/post `LockBits` luminance diff + window delta after every click | Blindly assumes click worked |
+| **Action batching** | `batch_actions` chains steps with one screenshot at the end | Round-trip after every key |
+| **API key privacy** | Stored locally with user-only NTFS ACL (`~/.config/pc-pilot/env`) | Often cloud-proxied |
+
+## What's New in v1.2.0
+
+- **Ghost Cursor + Glowing Bezier Trail** — true 32-bit per-pixel ARGB (`UpdateLayeredWindow`) AI pointer glides along a smooth cubic Bezier arc with a fading glow ribbon and rounded action pill (zero black fringes, and `point_at` never steals your real mouse).
+- **14-Bar Rolling Waveform HUD + Clickable Controls** — cyan bars for your mic input, violet bars for AI voice output, plus DPI-crisp non-focus-stealing **Mute** and **Stop** buttons docked on your active monitor.
+- **Guide Annotations (`annotate_screen`)** — numbered callout badges with **box**, **circle**, or **arrow** shapes to visually teach you where to click without touching your mouse.
+- **Set-of-Marks (`som_screen` + `click_mark`)** — draws crisp numbered tags on interactive UIA controls for instant `0 px` 1-shot clicking.
+- **Cursor-Free UIA Patterns (`uia_action`)** — `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, and `ValuePattern` without stealing your mouse cursor.
+- **Per-Monitor DPI v2 & Multi-Monitor** — `list_monitors`, negative secondary-monitor coordinates, and accurate mixed-DPI scaling (`100%`, `125%`, `150%`, `200%`).
+- **Post-Click Auto-Verify** — fast zero-JPEG `snapshot_verify` + `LockBits` luminance diff + foreground window check catches missed clicks before the model hallucinates success.
+- **Action Batching (`batch_actions`)** — execute keyboard/window/UIA sequences in one turn with a single post-batch screenshot.
+- **Offline Windows OCR (`read_screen_text`)** — zero-dependency built-in Windows 10/11 WinRT OCR (0 API tokens) that also acts as a fallback click locator for canvas/Electron/remote apps.
+
+## Try Saying
+
+| You say | What PC Pilot does |
+| --- | --- |
+| *"Show me where the export button is"* | Glides the glowing ghost cursor or draws a numbered Guide arrow — without touching your mouse |
+| *"Search Google for Rust async tutorials"* | Opens Google directly in your preferred browser (never Bing) and reads the screen |
+| *"Tag all buttons on screen, then click #4"* | Runs `som_screen` → `click_mark(4)` with `0 px` UIA precision |
+| *"Switch to VS Code, paste this, and press Enter"* | Chains all steps in a single `batch_actions` call with one post-batch screenshot |
+| *"Read the text inside that screenshot"* | Runs free offline Windows WinRT OCR (0 API tokens) |
+| *"Close Notepad"* / *"Close yourself"* | Sends surgical `WM_CLOSE` (never blind `Alt+F4`) or runs clean `quit_self` |
 
 ## Requirements
 
 - **Windows 10 or Windows 11** (`x64`)
-- **Node.js 22+** (uses built-in `WebSocket` and `fetch`) â€” https://nodejs.org/
-- A **Gemini API key** with Live API access â€” https://aistudio.google.com/apikey
+- **Node.js 22+** (built-in `WebSocket` and `fetch`) — https://nodejs.org/
+- A **Gemini API key** with Live API access — https://aistudio.google.com/apikey
 - Working microphone & speakers/headphones
 
-## Quick Setup (Double-click â€” No Git Required!)
+## Quick Setup (Double-click — No Git Required!)
 
-1. Install **Node.js 22+** (if you don't already have it) from https://nodejs.org/.
-2. Download **`PC-Pilot-v1.1.0-win-x64.zip`** from the [Latest Release](https://github.com/Ayoola-tech2024/pc-pilot/releases/latest) and **extract the whole folder**.
-3. Double-click **`PC-Pilot-Setup.exe`**.
-   - Paste your [Gemini API key](https://aistudio.google.com/apikey) (hidden input, saved privately to `%USERPROFILE%\.config\pc-pilot\env` with user-only permissions).
-   - Pick your preferred browser & voice.
-   - Click **`Save & Launch PC Pilot`** â€” it creates the **`PC Pilot Live Voice`** Desktop shortcut and starts immediately!
+1. Install **Node.js 22+** from https://nodejs.org/ (if you don't already have it).
+2. Download the latest **`PC-Pilot-v*-win-x64.zip`** from [Releases](https://github.com/Ayoola-tech2024/pc-pilot/releases/latest) and **extract the whole folder**.
+3. Double-click **`PC-Pilot-Setup.exe`**:
+   - Paste your [Gemini API key](https://aistudio.google.com/apikey) (saved privately to `%USERPROFILE%\.config\pc-pilot\env` with user-only NTFS ACL permissions).
+   - Pick your preferred browser and voice.
+   - Click **`Save & Launch PC Pilot`** — it creates the **`PC Pilot Live Voice`** Desktop shortcut and launches immediately.
 
-*(From then on, just double-click **`PC Pilot Live Voice`** on your Desktop.)*
-
-### Or set up from source (developers)
+### Or build from source
 
 ```powershell
 git clone https://github.com/Ayoola-tech2024/pc-pilot.git
@@ -65,27 +93,33 @@ PC_PILOT_GROUNDER=gemini-3.1-flash-lite
 PC_PILOT_VOICE=Aoede
 PC_PILOT_BROWSER=default
 PC_PILOT_LIVE_VISION=true
+PC_PILOT_GHOST_CURSOR=true
+PC_PILOT_MONITOR=active
+PC_PILOT_OCR_FALLBACK=true
 ```
-
-- Set `PC_PILOT_BROWSER=ego` (or `chrome`, `edge`, `brave`, `firefox`) to make URLs open in your preferred browser.
 
 ## Project Layout
 
 ```text
 pc-pilot/
-â”œâ”€â”€ pc_pilot_host.cs   # Native Windows host (audio, HUD, UIA, capture, input, app launcher)
-â”œâ”€â”€ pc-pilot.mjs       # Gemini 4 Live WebSocket controller, 3-tier clicker, planner, echo guard
-â”œâ”€â”€ setup.ps1          # One-click compiler, private API key setup, Desktop shortcut creator
-â”œâ”€â”€ start.ps1          # Clean launcher (auto-compiles host if missing)
-â”œâ”€â”€ .env.example       # Template for optional config
-â””â”€â”€ package.json       # Metadata (zero dependencies)
+├── pc_pilot_host.cs   # Native C# 5 host (WinMM audio, HUD waveform, ghost cursor, annotations, SoM, OCR, UIA, capture)
+├── pc-pilot.mjs       # Node 22 Gemini 4 Live controller, 4-tier clicker, batcher, auto-verify, planner
+├── setup_gui.cs       # Dark-mode native GUI setup & launcher (PC-Pilot-Setup.exe)
+├── setup.ps1          # CLI compiler, private API key setup, Desktop shortcut creator
+├── start.ps1          # Clean launcher (auto-compiles host if missing)
+├── .github/workflows/ # Automated Windows CI build (csc.exe + Node 22) & release packaging
+├── .env.example       # Template for optional config
+├── CONTRIBUTING.md    # How to contribute & C# 5 build constraints
+├── SECURITY.md        # Key storage, safety guardrails & reporting
+└── package.json       # Metadata (zero dependencies)
 ```
 
 ## Safety Notes
 
-- Your API key is stored locally outside the repo in `%USERPROFILE%\.config\pc-pilot\env` with user-only file permissions.
-- PC Pilot asks for spoken confirmation before destructive or irreversible actions (deleting files, sending messages/emails, payments, passwords).
-- Press **`F9`** to mute or **`Esc` twice** to stop playback instantly at any time.
+- Your API key is stored locally outside the repo in `%USERPROFILE%\.config\pc-pilot\env` with user-only NTFS permissions.
+- Blind `Alt+F4` and `2xEsc` tool calls are blocked in code — closing apps uses surgical `WM_CLOSE` via `close_window`, and closing PC Pilot itself uses `quit_self`.
+- PC Pilot asks for spoken confirmation before destructive or irreversible actions (deleting files, sending messages/emails, locking PC, payments, passwords).
+- See [SECURITY.md](SECURITY.md) for full details and vulnerability reporting.
 
 ## License
 

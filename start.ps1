@@ -19,7 +19,7 @@ if (-not (Test-Path $exe)) {
 }
 
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "  PC Pilot v1.1  (Live Vision + UIA + Zoom + Safe Controls)" -ForegroundColor White
+Write-Host "  PC Pilot v1.2  (Ghost Cursor + SoM + OCR + Multi-Monitor)" -ForegroundColor White
 Write-Host "=========================================================" -ForegroundColor Cyan
 Write-Host "  Speak naturally (or type a command here)!" -ForegroundColor Green
 Write-Host "  F7 = Live Vision | F8 = Echo Guard | F9 = Mute | 2xEsc = Stop" -ForegroundColor DarkGray

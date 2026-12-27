@@ -15,7 +15,7 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 | Feature | PC Pilot v1.2 | Cloud / Python Agents |
 | --- | --- | --- |
 | **Dependencies** | **0 npm packages, 0 Python/pip** (Node 22 + built-in `csc.exe`) | Heavy Python venv, Playwright, OpenCV |
-| **Native helper size** | **~88 KB release zip** (`pc_pilot_host.exe` 73 KB + GUI setup 15.5 KB) | Hundreds of MB |
+| **Native helper size** | **~96 KB release zip** (`pc_pilot_host.exe` 82 KB + GUI setup 15.5 KB) | Hundreds of MB |
 | **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD w/ clickable Mute & Stop, Guide arrows/circles/boxes, click ripple | None / raw mouse jump |
 | **Click grounding** | **4-tier:** UIA (`~50 ms`, `0 px`, + cursor-free `InvokePattern`/`ValuePattern`) -> SoM tags -> Vision -> `460x300` Zoom Crop -> Offline OCR | Single vision pass |
 | **HUD privacy** | `WDA_EXCLUDEFROMCAPTURE` (overlays never pollute screenshots) | Overlays block vision |

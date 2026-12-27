@@ -107,7 +107,28 @@ namespace PcPilotHost
         [DllImport("kernel32.dll", CharSet = CharSet.Auto)] public static extern IntPtr GetModuleHandle(string lpModuleName);
 
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx; public int cy; }
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential, Pack = 1)]
+        public struct BLENDFUNCTION
+        {
+            public byte BlendOp;
+            public byte BlendFlags;
+            public byte SourceConstantAlpha;
+            public byte AlphaFormat;
+        }
+        public const byte AC_SRC_OVER = 0x00;
+        public const byte AC_SRC_ALPHA = 0x01;
+        public const int ULW_ALPHA = 0x02;
+
+        [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+        [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr hdc);
+        [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+        [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("user32.dll")] public static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pprSrc, int crKey, ref BLENDFUNCTION pblend, int dwFlags);
+
         [StructLayout(LayoutKind.Sequential)] public struct INPUT { public uint type; public InputUnion U; }
         [StructLayout(LayoutKind.Explicit)] public struct InputUnion { [FieldOffset(0)] public KEYBDINPUT ki; [FieldOffset(0)] public MOUSEINPUT mi; }
         [StructLayout(LayoutKind.Sequential)] public struct MOUSEINPUT { public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public UIntPtr dwExtraInfo; }
@@ -522,14 +543,14 @@ namespace PcPilotHost
                 g.FillEllipse(glow, 26 - gs / 2f, 27 - gs / 2f, gs, gs);
             using (var dot = new SolidBrush(_dotColor))
                 g.FillEllipse(dot, 19, 20, 14, 14);
-            using (var fState = new Font("Segoe UI", 8.5f, FontStyle.Bold))
-            using (var fText = new Font("Segoe UI", 8.2f, FontStyle.Regular))
+            using (var fState = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fText = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel))
             using (var bState = new SolidBrush(Color.FromArgb(226, 232, 240)))
             using (var bText = new SolidBrush(Color.FromArgb(148, 163, 184)))
             {
-                g.DrawString("PC Pilot v1.2  •  " + _state, fState, bState, 46, 8);
+                g.DrawString("PC Pilot v1.2  •  " + _state, fState, bState, 46, 9);
                 string disp = _text.Length > 38 ? _text.Substring(0, 35) + "..." : _text;
-                g.DrawString(disp, fText, bText, 46, 27);
+                g.DrawString(disp, fText, bText, 46, 28);
             }
             // Rolling 14-bar audio waveform (cyan for mic input, violet for AI voice output)
             Color barColor = _isOutputLevel ? Color.FromArgb(192, 132, 252) : Color.FromArgb(34, 211, 238);
@@ -663,7 +684,7 @@ namespace PcPilotHost
     class GhostCursorForm : Form
     {
         private readonly PointF _p0, _c1, _c2, _p3;
-        private readonly int _ox, _oy;
+        private readonly int _ox, _oy, _w, _h;
         private readonly Color _color;
         private readonly string _label;
         private readonly int _glideTicks;
@@ -672,6 +693,7 @@ namespace PcPilotHost
         private readonly List<PointF> _trail = new List<PointF>();
         private PointF _head;
         private System.Windows.Forms.Timer _timer;
+        private bool _handleReady = false;
 
         public GhostCursorForm(int sx, int sy, int tx, int ty, int durationMs, Color color, string label)
         {
@@ -691,11 +713,13 @@ namespace PcPilotHost
 
             int minX = (int)Math.Floor(Math.Min(Math.Min(sx, tx), Math.Min(g1x, g2x))) - 60;
             int minY = (int)Math.Floor(Math.Min(Math.Min(sy, ty), Math.Min(g1y, g2y))) - 60;
-            int maxX = (int)Math.Ceiling(Math.Max(Math.Max(sx, tx), Math.Max(g1x, g2x))) + (_label.Length > 0 ? 220 : 60);
+            int maxX = (int)Math.Ceiling(Math.Max(Math.Max(sx, tx), Math.Max(g1x, g2x))) + (_label.Length > 0 ? 230 : 60);
             int maxY = (int)Math.Ceiling(Math.Max(Math.Max(sy, ty), Math.Max(g1y, g2y))) + 70;
 
             _ox = minX;
             _oy = minY;
+            _w = Math.Max(80, maxX - minX);
+            _h = Math.Max(80, maxY - minY);
             _p0 = new PointF(sx - _ox, sy - _oy);
             _c1 = new PointF(g1x - _ox, g1y - _oy);
             _c2 = new PointF(g2x - _ox, g2y - _oy);
@@ -710,13 +734,20 @@ namespace PcPilotHost
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             Location = new System.Drawing.Point(_ox, _oy);
-            Size = new System.Drawing.Size(Math.Max(80, maxX - minX), Math.Max(80, maxY - minY));
-            BackColor = Color.Black;
-            TransparencyKey = Color.Black;
-            DoubleBuffered = true;
+            Size = new System.Drawing.Size(_w, _h);
 
             _timer = new System.Windows.Forms.Timer { Interval = 16 };
             _timer.Tick += OnTick;
+        }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                cp.ExStyle |= Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE;
+                return cp;
+            }
         }
 
         private PointF EvalBezier(float t)
@@ -738,12 +769,12 @@ namespace PcPilotHost
                 float ease = 1f - (float)Math.Pow(1f - t, 3);
                 _head = EvalBezier(ease);
                 _trail.Add(_head);
-                if (_trail.Count > 24) _trail.RemoveAt(0);
-                Invalidate();
+                if (_trail.Count > 26) _trail.RemoveAt(0);
+                RenderLayered();
             }
             else
             {
-                _lingerAlpha -= 14;
+                _lingerAlpha -= 15;
                 if (_lingerAlpha <= 0)
                 {
                     _timer.Stop();
@@ -751,16 +782,16 @@ namespace PcPilotHost
                     Dispose();
                     return;
                 }
-                Invalidate();
+                RenderLayered();
             }
         }
 
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            int ex = Win32.GetWindowLong(Handle, Win32.GWL_EXSTYLE);
-            Win32.SetWindowLong(Handle, Win32.GWL_EXSTYLE, ex | Win32.WS_EX_LAYERED | Win32.WS_EX_TRANSPARENT | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE);
+            _handleReady = true;
             try { Win32.SetWindowDisplayAffinity(Handle, Win32.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            RenderLayered();
             _timer.Start();
         }
 
@@ -772,66 +803,115 @@ namespace PcPilotHost
 
         protected override bool ShowWithoutActivation { get { return true; } }
 
-        protected override void OnPaint(PaintEventArgs e)
+        private void RenderLayered()
         {
-            var g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
+            if (!_handleReady || IsDisposed || !IsHandleCreated) return;
             float fade = Math.Max(0f, Math.Min(1f, _lingerAlpha / 255f));
-
-            // Glowing fading Bezier ribbon trail
-            if (_trail.Count > 1)
+            using (var bmp = new Bitmap(_w, _h, PixelFormat.Format32bppPArgb))
             {
-                for (int i = 1; i < _trail.Count; i++)
+                using (var g = Graphics.FromImage(bmp))
                 {
-                    float frac = (float)i / _trail.Count;
-                    int a = (int)Math.Round(frac * 185 * fade);
-                    float w = 1.2f + frac * 3.8f;
-                    using (var pen = new Pen(Color.FromArgb(a, _color), w))
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    g.Clear(Color.Transparent);
+
+                    // Soft glowing Bezier ribbon trail (outer halo + crisp core)
+                    if (_trail.Count > 1)
                     {
-                        pen.StartCap = LineCap.Round;
-                        pen.EndCap = LineCap.Round;
-                        g.DrawLine(pen, _trail[i - 1], _trail[i]);
+                        for (int i = 1; i < _trail.Count; i++)
+                        {
+                            float frac = (float)i / _trail.Count;
+                            int glowA = (int)Math.Round(frac * frac * 90);
+                            int coreA = (int)Math.Round(frac * 215);
+                            using (var glowPen = new Pen(Color.FromArgb(glowA, _color), 3.0f + frac * 7.0f))
+                            using (var corePen = new Pen(Color.FromArgb(coreA, _color), 1.2f + frac * 2.8f))
+                            {
+                                glowPen.StartCap = LineCap.Round; glowPen.EndCap = LineCap.Round;
+                                corePen.StartCap = LineCap.Round; corePen.EndCap = LineCap.Round;
+                                g.DrawLine(glowPen, _trail[i - 1], _trail[i]);
+                                g.DrawLine(corePen, _trail[i - 1], _trail[i]);
+                            }
+                        }
+                    }
+
+                    // Layered soft radial halo at pointer tip (true alpha, zero black fringe!)
+                    using (var h1 = new SolidBrush(Color.FromArgb(32, _color)))
+                    using (var h2 = new SolidBrush(Color.FromArgb(68, _color)))
+                    {
+                        g.FillEllipse(h1, _head.X - 18, _head.Y - 18, 36, 36);
+                        g.FillEllipse(h2, _head.X - 9, _head.Y - 9, 18, 18);
+                    }
+
+                    // Sleek vector AI pointer
+                    var pts = new PointF[] {
+                        new PointF(_head.X, _head.Y),
+                        new PointF(_head.X + 2, _head.Y + 21),
+                        new PointF(_head.X + 7, _head.Y + 15),
+                        new PointF(_head.X + 12, _head.Y + 24),
+                        new PointF(_head.X + 15, _head.Y + 22),
+                        new PointF(_head.X + 10, _head.Y + 13),
+                        new PointF(_head.X + 18, _head.Y + 12)
+                    };
+                    using (var fill = new SolidBrush(Color.FromArgb(245, 15, 23, 42)))
+                    using (var border = new Pen(Color.FromArgb(255, _color), 2f))
+                    {
+                        g.FillPolygon(fill, pts);
+                        g.DrawPolygon(border, pts);
+                    }
+
+                    // Crisp rounded pill action badge
+                    if (_label.Length > 0)
+                    {
+                        using (var f = new Font("Segoe UI", 11.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+                        {
+                            SizeF sz = g.MeasureString(_label, f);
+                            float lx = _head.X + 22, ly = _head.Y + 14;
+                            float pw = sz.Width + 16, ph = 24f;
+                            using (var gp = new GraphicsPath())
+                            {
+                                float r = ph;
+                                gp.AddArc(lx, ly, r, r, 90, 180);
+                                gp.AddArc(lx + pw - r, ly, r, r, 270, 180);
+                                gp.CloseFigure();
+                                using (var bg = new SolidBrush(Color.FromArgb(232, 15, 23, 42)))
+                                using (var bp = new Pen(Color.FromArgb(220, _color), 1.5f))
+                                using (var tb = new SolidBrush(Color.FromArgb(248, 241, 245, 249)))
+                                {
+                                    g.FillPath(bg, gp);
+                                    g.DrawPath(bp, gp);
+                                    g.DrawString(_label, f, tb, lx + 8, ly + (ph - sz.Height) / 2f);
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            // Soft arrival halo
-            int ga = (int)Math.Round(75 * fade);
-            using (var halo = new SolidBrush(Color.FromArgb(ga, _color)))
-                g.FillEllipse(halo, _head.X - 10, _head.Y - 10, 20, 20);
-
-            // Vector AI pointer (dark slate fill, NOT pure black so TransparencyKey keeps it crisp)
-            var pts = new PointF[] {
-                new PointF(_head.X, _head.Y),
-                new PointF(_head.X + 2, _head.Y + 20),
-                new PointF(_head.X + 7, _head.Y + 15),
-                new PointF(_head.X + 12, _head.Y + 24),
-                new PointF(_head.X + 15, _head.Y + 22),
-                new PointF(_head.X + 10, _head.Y + 13),
-                new PointF(_head.X + 17, _head.Y + 12)
-            };
-            using (var fill = new SolidBrush(Color.FromArgb((int)Math.Round(240 * fade), 15, 23, 42)))
-            using (var border = new Pen(Color.FromArgb((int)Math.Round(250 * fade), _color), 2f))
-            {
-                g.FillPolygon(fill, pts);
-                g.DrawPolygon(border, pts);
-            }
-
-            if (_label.Length > 0)
-            {
-                using (var f = new Font("Segoe UI", 8.5f, FontStyle.Bold))
+                IntPtr screenDc = Win32.GetDC(IntPtr.Zero);
+                IntPtr memDc = Win32.CreateCompatibleDC(screenDc);
+                IntPtr hBitmap = IntPtr.Zero;
+                IntPtr oldBitmap = IntPtr.Zero;
+                try
                 {
-                    SizeF sz = g.MeasureString(_label, f);
-                    float lx = _head.X + 20, ly = _head.Y + 16;
-                    float pw = sz.Width + 12, ph = sz.Height + 6;
-                    using (var bg = new SolidBrush(Color.FromArgb((int)Math.Round(235 * fade), 15, 23, 42)))
-                    using (var bp = new Pen(Color.FromArgb((int)Math.Round(220 * fade), _color), 1.5f))
-                    using (var tb = new SolidBrush(Color.FromArgb((int)Math.Round(245 * fade), 241, 245, 249)))
+                    hBitmap = bmp.GetHbitmap(Color.FromArgb(0));
+                    oldBitmap = Win32.SelectObject(memDc, hBitmap);
+                    var topPos = new Win32.POINT { X = _ox, Y = _oy };
+                    var size = new Win32.SIZE { cx = _w, cy = _h };
+                    var srcPos = new Win32.POINT { X = 0, Y = 0 };
+                    var blend = new Win32.BLENDFUNCTION
                     {
-                        g.FillRectangle(bg, lx, ly, pw, ph);
-                        g.DrawRectangle(bp, lx, ly, pw, ph);
-                        g.DrawString(_label, f, tb, lx + 6, ly + 3);
-                    }
+                        BlendOp = Win32.AC_SRC_OVER,
+                        BlendFlags = 0,
+                        SourceConstantAlpha = (byte)Math.Round(255 * fade),
+                        AlphaFormat = Win32.AC_SRC_ALPHA
+                    };
+                    Win32.UpdateLayeredWindow(Handle, screenDc, ref topPos, ref size, memDc, ref srcPos, 0, ref blend, Win32.ULW_ALPHA);
+                }
+                finally
+                {
+                    if (oldBitmap != IntPtr.Zero) Win32.SelectObject(memDc, oldBitmap);
+                    if (hBitmap != IntPtr.Zero) Win32.DeleteObject(hBitmap);
+                    Win32.DeleteDC(memDc);
+                    Win32.ReleaseDC(IntPtr.Zero, screenDc);
                 }
             }
         }
@@ -1016,6 +1096,7 @@ namespace PcPilotHost
         private static string _verifyWindow = "";
         private static bool _ghostCursorEnabled = true;
         private static readonly List<Form> _annotations = new List<Form>();
+        private static GhostCursorForm _activeGhost = null;
         private static readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         private static readonly List<KeyValuePair<string, string>> _startApps = new List<KeyValuePair<string, string>>();
         private static int _selfPid = Process.GetCurrentProcess().Id;
@@ -1225,6 +1306,7 @@ namespace PcPilotHost
                         return;
                     }
                     case "capture_if_changed": Reply(id, CaptureIfChanged(GetStr(cmd, "monitor", "active"), GetInt(cmd, "maxWidth", 1024), GetInt(cmd, "quality", 62), GetInt(cmd, "threshold", 7))); return;
+                    case "snapshot_verify": Reply(id, SnapshotVerify(GetStr(cmd, "monitor", "active"), GetStr(cmd, "mode", "save"))); return;
                     case "crop_capture": Reply(id, CaptureRegion(GetInt(cmd, "x"), GetInt(cmd, "y"), GetInt(cmd, "w"), GetInt(cmd, "h"), GetInt(cmd, "maxWidth", 960), GetInt(cmd, "quality", 86), "")); return;
                     case "som_capture": Reply(id, SomCapture(GetStr(cmd, "monitor", "active"), GetInt(cmd, "limit", 45), GetInt(cmd, "maxWidth", 1280), GetInt(cmd, "quality", 80), GetStr(cmd, "flash", "false").Equals("true", StringComparison.OrdinalIgnoreCase))); return;
                     case "ocr": Reply(id, RunOfflineOcr(GetStr(cmd, "monitor", "active"), GetInt(cmd, "x", 0), GetInt(cmd, "y", 0), GetInt(cmd, "w", 0), GetInt(cmd, "h", 0), GetStr(cmd, "query", ""))); return;
@@ -1503,7 +1585,20 @@ namespace PcPilotHost
 
         private static void ShowGhostGlide(int sx, int sy, int tx, int ty, int durationMs, Color color, string label)
         {
-            try { _hud.BeginInvoke((Action)(() => { new GhostCursorForm(sx, sy, tx, ty, durationMs, color, label).Show(); })); } catch { }
+            try
+            {
+                _hud.BeginInvoke((Action)(() => {
+                    if (_activeGhost != null && !_activeGhost.IsDisposed)
+                    {
+                        try { _activeGhost.Close(); _activeGhost.Dispose(); } catch { }
+                    }
+                    var g = new GhostCursorForm(sx, sy, tx, ty, durationMs, color, label);
+                    _activeGhost = g;
+                    g.FormClosed += (s, e) => { if (_activeGhost == g) _activeGhost = null; };
+                    g.Show();
+                }));
+            }
+            catch { }
         }
 
         private static void ShowRipple(int x, int y, Color color)
@@ -1586,6 +1681,32 @@ namespace PcPilotHost
             long sum = 0;
             for (int i = 0; i < a.Length; i++) sum += Math.Abs(a[i] - b[i]);
             return (double)sum / a.Length;
+        }
+
+        private static Dictionary<string, object> SnapshotVerify(string monitorSpec, string mode)
+        {
+            Rectangle m = ResolveMonitor(monitorSpec);
+            using (var full = new Bitmap(m.Width, m.Height, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(full))
+                    g.CopyFromScreen(m.X, m.Y, 0, 0, new System.Drawing.Size(m.Width, m.Height), CopyPixelOperation.SourceCopy);
+                var info = GetActiveWindowInfo();
+                string winTitle = info["title"].ToString();
+                byte[] thumb = ComputeThumb(full);
+                if (mode == "compare")
+                {
+                    double diffVal = Math.Round(DiffThumb(_verifyThumbHash, thumb), 1);
+                    bool windowChanged = !string.Equals(_verifyWindow, winTitle, StringComparison.Ordinal);
+                    bool changed = diffVal >= 1.0 || windowChanged;
+                    return new Dictionary<string, object> {
+                        { "ok", true }, { "changed", changed }, { "diff", diffVal },
+                        { "windowChanged", windowChanged }, { "activeWindow", winTitle }, { "prevWindow", _verifyWindow }
+                    };
+                }
+                _verifyThumbHash = thumb;
+                _verifyWindow = winTitle;
+                return new Dictionary<string, object> { { "ok", true }, { "saved", true }, { "activeWindow", winTitle } };
+            }
         }
 
         private static Dictionary<string, object> CaptureRegion(int rx, int ry, int rw, int rh, int maxWidth, int quality, string diffRef)
@@ -1798,8 +1919,10 @@ namespace PcPilotHost
                     "function Aw($op,$t){$task=$asTask.MakeGenericMethod($t).Invoke($null,@($op));$task.Wait();$task.Result}" +
                     "$f=Aw ([Windows.Storage.StorageFile]::GetFileFromPathAsync('" + escPath + "')) ([Windows.Storage.StorageFile]);" +
                     "$st=Aw ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]);" +
+                    "try{" +
                     "$dec=Aw ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($st)) ([Windows.Graphics.Imaging.BitmapDecoder]);" +
                     "$bmp=Aw ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]);" +
+                    "try{" +
                     "$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages();" +
                     "if($null -eq $eng){throw 'Windows OCR engine unavailable (install a display language pack).'};" +
                     "$res=Aw ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]);" +
@@ -1810,9 +1933,11 @@ namespace PcPilotHost
                     "    $r=$w.BoundingRect;" +
                     "    $words+=@{text=$w.Text;x=[int][Math]::Round($r.X);y=[int][Math]::Round($r.Y);w=[int][Math]::Round($r.Width);h=[int][Math]::Round($r.Height)}" +
                     "  };" +
-                    "  $lines+=@{text=$l.Text;words=$words}" +
+                    "  $lines+=@{text=$l.Text;words=@($words)}" +
                     "};" +
-                    "@{ok=$true;text=$res.Text;lines=$lines}|ConvertTo-Json -Depth 6 -Compress";
+                    "@{ok=$true;text=$res.Text;lines=@($lines)}|ConvertTo-Json -Depth 6 -Compress" +
+                    "}finally{if($bmp){$bmp.Dispose()}}" +
+                    "}finally{if($st){$st.Dispose()}}";
 
                 string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
                 var psi = new ProcessStartInfo
@@ -1827,9 +1952,17 @@ namespace PcPilotHost
                 };
                 using (var p = Process.Start(psi))
                 {
+                    var errBuf = new StringBuilder();
+                    p.ErrorDataReceived += (s, ea) => { if (ea.Data != null) lock (errBuf) { errBuf.AppendLine(ea.Data); } };
+                    p.BeginErrorReadLine();
                     string stdout = p.StandardOutput.ReadToEnd();
-                    string stderr = p.StandardError.ReadToEnd();
-                    p.WaitForExit(12000);
+                    if (!p.WaitForExit(12000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return new Dictionary<string, object> { { "ok", false }, { "error", "OCR timed out" } };
+                    }
+                    string stderr;
+                    lock (errBuf) { stderr = errBuf.ToString(); }
                     if (string.IsNullOrWhiteSpace(stdout))
                         return new Dictionary<string, object> { { "ok", false }, { "error", string.IsNullOrWhiteSpace(stderr) ? "OCR failed" : stderr.Trim() } };
 
@@ -2221,12 +2354,24 @@ namespace PcPilotHost
                    ct == ControlType.SplitButton || ct == ControlType.TreeItem;
         }
 
+        private static IntPtr GetTargetWindowHandle()
+        {
+            IntPtr h = Win32.GetForegroundWindow();
+            uint pid; Win32.GetWindowThreadProcessId(h, out pid);
+            if (h == IntPtr.Zero || (int)pid == _selfPid)
+            {
+                var wins = EnumTopWindows();
+                if (wins.Count > 0) return new IntPtr(Convert.ToInt64(wins[0]["hwnd"]));
+            }
+            return h;
+        }
+
         private static Dictionary<string, object> UiaList(int limit)
         {
             var items = new List<Dictionary<string, object>>();
             try
             {
-                IntPtr h = Win32.GetForegroundWindow();
+                IntPtr h = GetTargetWindowHandle();
                 var root = AutomationElement.FromHandle(h);
                 if (root == null) return new Dictionary<string, object> { { "ok", false }, { "error", "No UIA root" } };
                 Rectangle vb = GetVirtualBounds();
@@ -2286,7 +2431,7 @@ namespace PcPilotHost
             try
             {
                 Rectangle vb = GetVirtualBounds();
-                var root = AutomationElement.FromHandle(Win32.GetForegroundWindow());
+                var root = AutomationElement.FromHandle(GetTargetWindowHandle());
                 if (root == null) return null;
 
                 AutomationElement best = null;

@@ -396,10 +396,11 @@ Critical rules:
 3. For complex or multi-step tasks, call think_and_plan(goal) FIRST.
 4. For fast multi-step sequences (e.g., focus app -> Ctrl+L -> type -> Enter), use batch_actions(steps=[...]) to execute in one shot!
 5. To click ANY UI element:
+   - Use uia_action(query="...", mode="invoke"|"set_value") when a simple native button/toggle/input exists and you don't want to move the user's cursor!
    - Use click_target(target="...", label="...") (4-tier: UIA -> Vision -> Zoom Crop -> Offline OCR, with post-click auto-verify!).
    - In dense UIs with many buttons/menus, call som_screen() then click_mark(id) for instant 0px exact clicking.
    - If post-click verify reports changed=false and windowChanged=false, double-check the screen or try a different locator instead of claiming success!
-6. When the user asks "show me where X is" or wants step-by-step guidance without clicking, use point_at or annotate_screen (numbered Guide callouts!).
+6. When the user asks "show me where X is" or wants step-by-step guidance without clicking, use point_at or annotate_screen (numbered Guide callouts with shape='box'|'circle'|'arrow').
 7. To read text inside images, canvases, PDFs, or remote windows without wasting tokens, use read_screen_text (offline Windows OCR).
 8. Live screen awareness is active (smart change-detection sends new frames automatically whenever pages finish loading or windows switch). Always inspect the latest screenshot — if unsure whether a page finished loading, wait(1000) or call see_screen().
 9. ONLY claim success if ok=true and the screen confirms it. Never hallucinate results!
@@ -664,7 +665,7 @@ async function resolveTarget(target, label = "", monitor = defaultMonitor) {
 
 async function verifiedClickAt(px, py, rx, ry, rw, rh, label, source, locatorMs, button, clicks, monitor) {
   await callHost("highlight", { x: rx, y: ry, w: rw, h: rh });
-  await callHost("capture", { monitor, maxWidth: 640, quality: 40, diffRef: "save" }, 4000);
+  await callHost("snapshot_verify", { monitor, mode: "save" }, 3000);
   const clk = await callHost("click", {
     x: px, y: py,
     button: String(button || "left"),
@@ -673,7 +674,13 @@ async function verifiedClickAt(px, py, rx, ry, rw, rh, label, source, locatorMs,
     coordSpace: "pixel",
     monitor,
   });
-  const after = await captureAndShare(320, 74, monitor, "compare");
+  let after;
+  if (suppressCapture) {
+    await new Promise((r) => setTimeout(r, 220));
+    after = await callHost("snapshot_verify", { monitor, mode: "compare" }, 3000);
+  } else {
+    after = await captureAndShare(300, 74, monitor, "compare");
+  }
   const changed = after.ok && !after.skipped ? Boolean(after.changed) : true;
   const windowChanged = after.ok ? Boolean(after.windowChanged) : false;
   const diff = typeof after.diff === "number" ? after.diff : null;

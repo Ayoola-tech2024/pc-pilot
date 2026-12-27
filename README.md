@@ -26,15 +26,26 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 
 ## What's New in v1.2.0
 
-- **Ghost Cursor + Bezier Trail** — glowing vector AI pointer glides along a smooth cubic Bezier arc with a fading ribbon trail (and `point_at` never steals your real mouse).
-- **14-Bar Rolling Waveform HUD + Clickable Controls** — cyan bars for your mic input, violet bars for AI voice output, plus non-focus-stealing **Mute** and **Stop** buttons docked on your active monitor.
+- **Ghost Cursor + Glowing Bezier Trail** — true 32-bit per-pixel ARGB (`UpdateLayeredWindow`) AI pointer glides along a smooth cubic Bezier arc with a fading glow ribbon and rounded action pill (zero black fringes, and `point_at` never steals your real mouse).
+- **14-Bar Rolling Waveform HUD + Clickable Controls** — cyan bars for your mic input, violet bars for AI voice output, plus DPI-crisp non-focus-stealing **Mute** and **Stop** buttons docked on your active monitor.
 - **Guide Annotations (`annotate_screen`)** — numbered callout badges with **box**, **circle**, or **arrow** shapes to visually teach you where to click without touching your mouse.
 - **Set-of-Marks (`som_screen` + `click_mark`)** — draws crisp numbered tags on interactive UIA controls for instant `0 px` 1-shot clicking.
 - **Cursor-Free UIA Patterns (`uia_action`)** — `InvokePattern`, `TogglePattern`, `SelectionItemPattern`, `ExpandCollapsePattern`, and `ValuePattern` without stealing your mouse cursor.
 - **Per-Monitor DPI v2 & Multi-Monitor** — `list_monitors`, negative secondary-monitor coordinates, and accurate mixed-DPI scaling (`100%`, `125%`, `150%`, `200%`).
-- **Post-Click Auto-Verify** — fast `LockBits` luminance diff + foreground window check catches missed clicks before the model hallucinates success.
+- **Post-Click Auto-Verify** — fast zero-JPEG `snapshot_verify` + `LockBits` luminance diff + foreground window check catches missed clicks before the model hallucinates success.
 - **Action Batching (`batch_actions`)** — execute keyboard/window/UIA sequences in one turn with a single post-batch screenshot.
 - **Offline Windows OCR (`read_screen_text`)** — zero-dependency built-in Windows 10/11 WinRT OCR (0 API tokens) that also acts as a fallback click locator for canvas/Electron/remote apps.
+
+## Try Saying
+
+| You say | What PC Pilot does |
+| --- | --- |
+| *"Show me where the export button is"* | Glides the glowing ghost cursor or draws a numbered Guide arrow — without touching your mouse |
+| *"Search Google for Rust async tutorials"* | Opens Google directly in your preferred browser (never Bing) and reads the screen |
+| *"Tag all buttons on screen, then click #4"* | Runs `som_screen` → `click_mark(4)` with `0 px` UIA precision |
+| *"Switch to VS Code, paste this, and press Enter"* | Chains all steps in a single `batch_actions` call with one post-batch screenshot |
+| *"Read the text inside that screenshot"* | Runs free offline Windows WinRT OCR (0 API tokens) |
+| *"Close Notepad"* / *"Close yourself"* | Sends surgical `WM_CLOSE` (never blind `Alt+F4`) or runs clean `quit_self` |
 
 ## Requirements
 

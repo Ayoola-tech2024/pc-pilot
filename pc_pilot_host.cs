@@ -6,6 +6,7 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.IO;
 using System.Linq;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
@@ -13,6 +14,7 @@ using System.Web.Script.Serialization;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using Microsoft.Win32;
 
 namespace PcPilotHost
 {
@@ -97,7 +99,10 @@ namespace PcPilotHost
         [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern bool LockWorkStation();
         [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool IsZoomed(IntPtr hWnd);
+        [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr hWnd);
         [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+        [DllImport("kernel32.dll")] public static extern ulong GetTickCount64();
         [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
         [DllImport("kernel32.dll")] public static extern uint GetCurrentThreadId();
@@ -1810,7 +1815,7 @@ namespace PcPilotHost
 
             Out.Emit(new Dictionary<string, object> {
                 { "type", "ready" },
-                { "version", "1.4.0" },
+                { "version", "1.5.0" },
                 { "mic", micOk }, { "spk", spkOk },
                 { "width", primary.Width },
                 { "height", primary.Height },
@@ -1968,6 +1973,8 @@ namespace PcPilotHost
                     case "system_control": Reply(id, SystemControl(GetStr(cmd, "action"))); return;
                     case "save_screenshot": Reply(id, SaveScreenshot(GetStr(cmd, "monitor", "active"))); return;
                     case "system_info": Reply(id, GetSystemInfo()); return;
+                    case "pc_audit": Reply(id, RunPcAudit()); return;
+                    case "focused_info": Reply(id, GetFocusedInputInfo()); return;
                     case "uia_find": Reply(id, UiaFind(GetStr(cmd, "query"))); return;
                     case "uia_list": Reply(id, UiaList(GetInt(cmd, "limit", 45))); return;
                     case "uia_invoke": Reply(id, UiaInvoke(GetStr(cmd, "query"))); return;
@@ -2078,9 +2085,18 @@ namespace PcPilotHost
                     {
                         string text = GetStr(cmd, "text");
                         bool pressEnter = GetStr(cmd, "pressEnter").Equals("true", StringComparison.OrdinalIgnoreCase);
+                        var finfo = GetFocusedInputInfo();
                         TypeUnicode(text);
                         if (pressEnter) { Thread.Sleep(40); PressCombo("Enter"); }
-                        Reply(id, new Dictionary<string, object> { { "ok", true }, { "length", text.Length } });
+                        var res = new Dictionary<string, object> {
+                            { "ok", true }, { "length", text.Length },
+                            { "activeWindow", finfo["activeWindow"] },
+                            { "activeProcess", finfo["activeProcess"] },
+                            { "focusedControl", finfo["focusedControl"] },
+                            { "focusedEditable", finfo["editable"] }
+                        };
+                        if (finfo.ContainsKey("warning")) res["warning"] = finfo["warning"];
+                        Reply(id, res);
                         return;
                     }
                     case "press_key":
@@ -2597,11 +2613,32 @@ namespace PcPilotHost
                 if (prot != null)
                     return new Dictionary<string, object> { { "ok", false }, { "blocked", "protected_surface" }, { "error", prot } };
 
+                double ocrScale = 1.0;
                 using (var bmp = new Bitmap(rw, rh, PixelFormat.Format24bppRgb))
                 {
                     using (var g = Graphics.FromImage(bmp))
                         g.CopyFromScreen(rx, ry, 0, 0, new System.Drawing.Size(rw, rh), CopyPixelOperation.SourceCopy);
-                    bmp.Save(tmpPng, ImageFormat.Png);
+
+                    // Downscale full-screen OCR to 1280px wide (~2.2x faster under high RAM load!) while keeping small crops 1:1
+                    if (rw > 1280 && rh > 200)
+                    {
+                        ocrScale = 1280.0 / rw;
+                        int sw = (int)Math.Round(rw * ocrScale);
+                        int sh = (int)Math.Round(rh * ocrScale);
+                        using (var scaled = new Bitmap(sw, sh, PixelFormat.Format24bppRgb))
+                        {
+                            using (var g2 = Graphics.FromImage(scaled))
+                            {
+                                g2.InterpolationMode = InterpolationMode.HighQualityBilinear;
+                                g2.DrawImage(bmp, 0, 0, sw, sh);
+                            }
+                            scaled.Save(tmpPng, ImageFormat.Png);
+                        }
+                    }
+                    else
+                    {
+                        bmp.Save(tmpPng, ImageFormat.Png);
+                    }
                 }
 
                 string stdout = _ocrWorker.RecognizeJson(tmpPng);
@@ -2615,9 +2652,11 @@ namespace PcPilotHost
                 string qLow = (query ?? "").Trim().ToLowerInvariant();
                 string[] qTokens = qLow.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
                 var matches = new List<Dictionary<string, object>>();
+                var fuzzyMatches = new List<Dictionary<string, object>>();
                 var linesObj = parsed.ContainsKey("lines") ? parsed["lines"] as System.Collections.ArrayList : null;
                 if (linesObj != null)
                 {
+                    double invScale = 1.0 / ocrScale;
                     foreach (var lObj in linesObj)
                     {
                         var lineDict = lObj as Dictionary<string, object>;
@@ -2631,10 +2670,10 @@ namespace PcPilotHost
                         {
                             var wd = wObj as Dictionary<string, object>;
                             if (wd == null) continue;
-                            int wx = Convert.ToInt32(wd["x"]) + rx;
-                            int wy = Convert.ToInt32(wd["y"]) + ry;
-                            int ww = Convert.ToInt32(wd["w"]);
-                            int wh = Convert.ToInt32(wd["h"]);
+                            int wx = (int)Math.Round(Convert.ToInt32(wd["x"]) * invScale) + rx;
+                            int wy = (int)Math.Round(Convert.ToInt32(wd["y"]) * invScale) + ry;
+                            int ww = Math.Max(4, (int)Math.Round(Convert.ToInt32(wd["w"]) * invScale));
+                            int wh = Math.Max(4, (int)Math.Round(Convert.ToInt32(wd["h"]) * invScale));
                             wd["x"] = wx; wd["y"] = wy; wd["w"] = ww; wd["h"] = wh;
                             wd["cx"] = wx + ww / 2; wd["cy"] = wy + wh / 2;
                             wordList.Add(wd);
@@ -2679,6 +2718,40 @@ namespace PcPilotHost
                                 }
                             }
                         }
+                        // Fuzzy prefix/overlap fallback for long multi-word labels (e.g. "damisile (You) subtitle...")
+                        if (qTokens.Length > 1 && matches.Count == 0 && wordList.Count > 0)
+                        {
+                            int hitCount = 0;
+                            int fx1 = int.MaxValue, fy1 = int.MaxValue, fx2 = int.MinValue, fy2 = int.MinValue;
+                            var hitWords = new List<string>();
+                            foreach (var wd in wordList)
+                            {
+                                string wt = wd["text"].ToString().ToLowerInvariant();
+                                bool matchedTok = false;
+                                foreach (var qt in qTokens)
+                                {
+                                    if (qt.Length >= 3 && wt.Contains(qt)) { matchedTok = true; break; }
+                                }
+                                if (matchedTok)
+                                {
+                                    hitCount++;
+                                    int sx = Convert.ToInt32(wd["x"]), sy = Convert.ToInt32(wd["y"]);
+                                    int sw2 = Convert.ToInt32(wd["w"]), sh2 = Convert.ToInt32(wd["h"]);
+                                    if (sx < fx1) fx1 = sx; if (sy < fy1) fy1 = sy;
+                                    if (sx + sw2 > fx2) fx2 = sx + sw2; if (sy + sh2 > fy2) fy2 = sy + sh2;
+                                    hitWords.Add(wd["text"].ToString());
+                                }
+                            }
+                            if (hitCount >= Math.Min(2, qTokens.Length) && fx2 > fx1 && fy2 > fy1)
+                            {
+                                fuzzyMatches.Add(new Dictionary<string, object> {
+                                    { "text", string.Join(" ", hitWords) },
+                                    { "x", fx1 }, { "y", fy1 }, { "w", fx2 - fx1 }, { "h", fy2 - fy1 },
+                                    { "cx", (fx1 + fx2) / 2 }, { "cy", (fy1 + fy2) / 2 },
+                                    { "line", lineText }, { "isSpan", true }, { "fuzzyScore", hitCount }
+                                });
+                            }
+                        }
                         else if (qLow.Length > 0 && matches.Count == 0 && lineText.ToLowerInvariant().Contains(qLow) && lx2 > lx1 && ly2 > ly1)
                         {
                             matches.Add(new Dictionary<string, object> {
@@ -2687,6 +2760,11 @@ namespace PcPilotHost
                             });
                         }
                     }
+                }
+                if (matches.Count == 0 && fuzzyMatches.Count > 0)
+                {
+                    fuzzyMatches.Sort((a, b) => Convert.ToInt32(b["fuzzyScore"]).CompareTo(Convert.ToInt32(a["fuzzyScore"])));
+                    matches.Add(fuzzyMatches[0]);
                 }
                 string fullText = parsed.ContainsKey("text") && parsed["text"] != null ? parsed["text"].ToString() : "";
                 return new Dictionary<string, object> {
@@ -2832,10 +2910,54 @@ namespace PcPilotHost
 
             var target = matches[0];
             IntPtr h = new IntPtr(Convert.ToInt64(target["hwnd"]));
-            if (action == "close") Win32.PostMessage(h, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
-            else if (action == "minimize") Win32.ShowWindow(h, Win32.SW_MINIMIZE);
-            else if (action == "maximize") Win32.ShowWindow(h, Win32.SW_MAXIMIZE);
-            Thread.Sleep(250);
+            if (action == "close")
+            {
+                Win32.PostMessage(h, Win32.WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                Thread.Sleep(350);
+                bool stillOpen = Win32.IsWindow(h) && Win32.IsWindowVisible(h);
+                if (stillOpen)
+                {
+                    return new Dictionary<string, object> {
+                        { "ok", false }, { "action", action }, { "stillOpen", true },
+                        { "title", target["title"] }, { "process", target["process"] },
+                        { "error", "Window '" + target["title"] + "' did not close (may have unsaved changes or run as Administrator)." }
+                    };
+                }
+            }
+            else if (action == "minimize")
+            {
+                Win32.ShowWindow(h, Win32.SW_MINIMIZE);
+                Thread.Sleep(220);
+                if (!Win32.IsIconic(h))
+                {
+                    return new Dictionary<string, object> {
+                        { "ok", false }, { "action", action }, { "elevated", true },
+                        { "title", target["title"] }, { "process", target["process"] },
+                        { "error", "Could not minimize '" + target["title"] + "' (likely running as Administrator — Windows UIPI blocks non-admin control)." }
+                    };
+                }
+            }
+            else if (action == "maximize")
+            {
+                if (Win32.IsIconic(h)) Win32.ShowWindow(h, Win32.SW_RESTORE);
+                Win32.ShowWindow(h, Win32.SW_MAXIMIZE);
+                Thread.Sleep(220);
+                if (!Win32.IsZoomed(h))
+                {
+                    // Retry after bringing to top
+                    Win32.BringWindowToTop(h);
+                    Win32.ShowWindow(h, Win32.SW_MAXIMIZE);
+                    Thread.Sleep(180);
+                }
+                if (!Win32.IsZoomed(h))
+                {
+                    return new Dictionary<string, object> {
+                        { "ok", false }, { "action", action }, { "elevated", true },
+                        { "title", target["title"] }, { "process", target["process"] },
+                        { "error", "Could not maximize '" + target["title"] + "' (it is running as Administrator — Windows UIPI blocks non-admin apps from resizing elevated windows like Task Manager). Tell the user honestly." }
+                    };
+                }
+            }
             return new Dictionary<string, object> {
                 { "ok", true }, { "action", action },
                 { "title", target["title"] }, { "process", target["process"] }
@@ -2860,14 +2982,61 @@ namespace PcPilotHost
             return new Dictionary<string, object> { { "ok", ok }, { "length", (text ?? "").Length } };
         }
 
+        private static Dictionary<string, object> GetFocusedInputInfo()
+        {
+            var win = GetActiveWindowInfo();
+            string ctrlDesc = "unknown";
+            bool editable = true;
+            string warn = null;
+            try
+            {
+                var el = AutomationElement.FocusedElement;
+                if (el != null)
+                {
+                    var cur = el.Current;
+                    string ct = cur.ControlType != null ? cur.ControlType.ProgrammaticName.Replace("ControlType.", "") : "Unknown";
+                    string nm = (cur.Name ?? "").Trim();
+                    if (nm.Length > 40) nm = nm.Substring(0, 37) + "...";
+                    ctrlDesc = string.IsNullOrEmpty(nm) ? ct : (ct + " \"" + nm + "\"");
+                    object pat;
+                    bool hasVal = el.TryGetCurrentPattern(ValuePattern.Pattern, out pat) && !((ValuePattern)pat).Current.IsReadOnly;
+                    bool hasTxt = el.TryGetCurrentPattern(TextPattern.Pattern, out pat);
+                    bool isEditType = ct == "Edit" || ct == "Document" || ct == "ComboBox";
+                    bool isNonEditChrome = ct == "Button" || ct == "TabItem" || ct == "MenuItem" || ct == "CheckBox" || ct == "RadioButton" || ct == "Hyperlink" || ct == "TitleBar" || ct == "Window";
+                    editable = isEditType || hasVal || hasTxt || !isNonEditChrome;
+                    if (!editable)
+                        warn = "Focused element is " + ctrlDesc + " in '" + win["title"] + "' (NOT a text box). Click the text input field first!";
+                }
+            }
+            catch { }
+            var res = new Dictionary<string, object> {
+                { "ok", true },
+                { "activeWindow", win["title"] },
+                { "activeProcess", win["process"] },
+                { "focusedControl", ctrlDesc },
+                { "editable", editable }
+            };
+            if (!string.IsNullOrEmpty(warn)) res["warning"] = warn;
+            return res;
+        }
+
         private static Dictionary<string, object> PasteText(string text, bool pressEnter)
         {
+            var finfo = GetFocusedInputInfo();
             var r = SetClipboardText(text);
             if (!Convert.ToBoolean(r["ok"])) return r;
-            Thread.Sleep(50);
+            Thread.Sleep(55);
             PressCombo("Ctrl+V");
-            if (pressEnter) { Thread.Sleep(50); PressCombo("Enter"); }
-            return new Dictionary<string, object> { { "ok", true }, { "length", (text ?? "").Length }, { "method", "clipboard_paste" } };
+            if (pressEnter) { Thread.Sleep(55); PressCombo("Enter"); }
+            var res = new Dictionary<string, object> {
+                { "ok", true }, { "length", (text ?? "").Length }, { "method", "clipboard_paste" },
+                { "activeWindow", finfo["activeWindow"] },
+                { "activeProcess", finfo["activeProcess"] },
+                { "focusedControl", finfo["focusedControl"] },
+                { "focusedEditable", finfo["editable"] }
+            };
+            if (finfo.ContainsKey("warning")) res["warning"] = finfo["warning"];
+            return res;
         }
 
         private static void TapVk(ushort vk)
@@ -2911,6 +3080,61 @@ namespace PcPilotHost
             return new Dictionary<string, object> { { "ok", true }, { "path", file }, { "width", m.Width }, { "height", m.Height } };
         }
 
+        private static Dictionary<string, object> GetNetworkSummary()
+        {
+            var net = new Dictionary<string, object>();
+            try
+            {
+                var active = NetworkInterface.GetAllNetworkInterfaces()
+                    .Where(n => n.OperationalStatus == OperationalStatus.Up &&
+                                n.NetworkInterfaceType != NetworkInterfaceType.Loopback &&
+                                n.NetworkInterfaceType != NetworkInterfaceType.Tunnel)
+                    .OrderByDescending(n => n.NetworkInterfaceType == NetworkInterfaceType.Wireless80211 || n.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 1 : 0)
+                    .FirstOrDefault();
+                if (active != null)
+                {
+                    var stats = active.GetIPv4Statistics();
+                    net["adapter"] = active.Name;
+                    net["type"] = active.NetworkInterfaceType.ToString();
+                    net["speedMbps"] = active.Speed > 0 ? Math.Round(active.Speed / 1e6, 0) : 0;
+                    net["sentMb"] = Math.Round(stats.BytesSent / (1024.0 * 1024.0), 1);
+                    net["receivedMb"] = Math.Round(stats.BytesReceived / (1024.0 * 1024.0), 1);
+                }
+            }
+            catch { }
+            try
+            {
+                var psi = new ProcessStartInfo {
+                    FileName = "netsh.exe", Arguments = "wlan show interfaces",
+                    UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardOutput = true, RedirectStandardError = true
+                };
+                using (var p = Process.Start(psi))
+                {
+                    if (p != null)
+                    {
+                        string outText = p.StandardOutput.ReadToEnd();
+                        p.WaitForExit(1200);
+                        foreach (var rawLine in outText.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                        {
+                            int idx = rawLine.IndexOf(':');
+                            if (idx <= 0) continue;
+                            string k = rawLine.Substring(0, idx).Trim().ToLowerInvariant();
+                            string v = rawLine.Substring(idx + 1).Trim();
+                            if (k == "ssid") net["wifiSsid"] = v;
+                            else if (k == "signal") net["wifiSignal"] = v;
+                            else if (k == "radio type") net["wifiRadio"] = v;
+                            else if (k == "receive rate (mbps)") net["wifiRxMbps"] = v;
+                            else if (k == "transmit rate (mbps)") net["wifiTxMbps"] = v;
+                            else if (k == "state") net["wifiState"] = v;
+                        }
+                    }
+                }
+            }
+            catch { }
+            return net;
+        }
+
         private static Dictionary<string, object> GetSystemInfo()
         {
             var snap = _vitals.CollectSnapshot(EnumTopWindows());
@@ -2918,6 +3142,133 @@ namespace PcPilotHost
             snap["screen"] = Win32.GetSystemMetrics(Win32.SM_CXSCREEN) + "x" + Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
             snap["virtualScreen"] = vb.Width + "x" + vb.Height;
             snap["monitorCount"] = Screen.AllScreens != null ? Screen.AllScreens.Length : 1;
+            snap["network"] = GetNetworkSummary();
+            return snap;
+        }
+
+        private static Dictionary<string, object> RunPcAudit()
+        {
+            var snap = GetSystemInfo();
+            // 1. Real disk drives & free space
+            var drives = new List<Dictionary<string, object>>();
+            try
+            {
+                foreach (var d in DriveInfo.GetDrives())
+                {
+                    if (!d.IsReady || d.TotalSize <= 0) continue;
+                    double totalGb = Math.Round(d.TotalSize / (1024.0 * 1024.0 * 1024.0), 1);
+                    double freeGb = Math.Round(d.AvailableFreeSpace / (1024.0 * 1024.0 * 1024.0), 1);
+                    double usedGb = Math.Round(totalGb - freeGb, 1);
+                    int usedPct = (int)Math.Round((usedGb / totalGb) * 100.0);
+                    drives.Add(new Dictionary<string, object> {
+                        { "name", d.Name }, { "label", d.VolumeLabel }, { "type", d.DriveType.ToString() },
+                        { "freeGb", freeGb }, { "usedGb", usedGb }, { "totalGb", totalGb }, { "usedPercent", usedPct }
+                    });
+                }
+            }
+            catch { }
+
+            // 2. Real installed software (Registry Uninstall + Start Menu, deduped)
+            var apps = new SortedSet<string>(StringComparer.OrdinalIgnoreCase);
+            var regRoots = new[] {
+                new KeyValuePair<RegistryKey, string>(Registry.LocalMachine, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
+                new KeyValuePair<RegistryKey, string>(Registry.LocalMachine, @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"),
+                new KeyValuePair<RegistryKey, string>(Registry.CurrentUser, @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall")
+            };
+            foreach (var pair in regRoots)
+            {
+                try
+                {
+                    using (var key = pair.Key.OpenSubKey(pair.Value))
+                    {
+                        if (key == null) continue;
+                        foreach (var subName in key.GetSubKeyNames())
+                        {
+                            try
+                            {
+                                using (var sub = key.OpenSubKey(subName))
+                                {
+                                    if (sub == null) continue;
+                                    object sysComp = sub.GetValue("SystemComponent");
+                                    if (sysComp != null && sysComp.ToString() == "1") continue;
+                                    string dn = (sub.GetValue("DisplayName") ?? "").ToString().Trim();
+                                    if (string.IsNullOrEmpty(dn)) continue;
+                                    string dl = dn.ToLowerInvariant();
+                                    if (dl.Contains("redistributable") || dl.Contains("update for ") || dl.Contains("security update") || dl.Contains("windows sdk") || dl.Contains("hotfix"))
+                                        continue;
+                                    apps.Add(dn);
+                                }
+                            }
+                            catch { }
+                        }
+                    }
+                }
+                catch { }
+            }
+            foreach (var kv in _startApps)
+            {
+                string n = (kv.Key ?? "").Trim();
+                if (n.Length >= 2 && !n.ToLowerInvariant().Contains("uninstall") && !n.ToLowerInvariant().Contains("readme"))
+                    apps.Add(n);
+            }
+
+            // 3. User folders overview + recent files
+            var folders = new List<Dictionary<string, object>>();
+            var recentFiles = new List<KeyValuePair<DateTime, Dictionary<string, object>>>();
+            var userDirs = new[] {
+                new KeyValuePair<string, string>("Desktop", Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory)),
+                new KeyValuePair<string, string>("Documents", Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)),
+                new KeyValuePair<string, string>("Downloads", Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads")),
+                new KeyValuePair<string, string>("Pictures", Environment.GetFolderPath(Environment.SpecialFolder.MyPictures))
+            };
+            foreach (var ud in userDirs)
+            {
+                if (string.IsNullOrEmpty(ud.Value) || !Directory.Exists(ud.Value)) continue;
+                try
+                {
+                    var di = new DirectoryInfo(ud.Value);
+                    var topFiles = di.GetFiles();
+                    var topDirs = di.GetDirectories();
+                    long bytes = 0;
+                    foreach (var fi in topFiles)
+                    {
+                        bytes += fi.Length;
+                        recentFiles.Add(new KeyValuePair<DateTime, Dictionary<string, object>>(fi.LastWriteTime, new Dictionary<string, object> {
+                            { "folder", ud.Key }, { "name", fi.Name },
+                            { "kb", (int)Math.Round(fi.Length / 1024.0) },
+                            { "modified", fi.LastWriteTime.ToString("MMM d h:mm tt") }
+                        }));
+                    }
+                    folders.Add(new Dictionary<string, object> {
+                        { "name", ud.Key },
+                        { "topFiles", topFiles.Length },
+                        { "subfolders", topDirs.Length },
+                        { "topFilesMb", Math.Round(bytes / (1024.0 * 1024.0), 1) }
+                    });
+                }
+                catch { }
+            }
+            recentFiles.Sort((a, b) => b.Key.CompareTo(a.Key));
+
+            // 4. Hardware / OS specs
+            string cpuName = "";
+            try
+            {
+                using (var ck = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0"))
+                    if (ck != null) cpuName = (ck.GetValue("ProcessorNameString") ?? "").ToString().Trim();
+            }
+            catch { }
+            double uptimeHours = Math.Round(Win32.GetTickCount64() / 3600000.0, 1);
+
+            snap["drives"] = drives;
+            snap["cpuName"] = cpuName;
+            snap["cpuCores"] = Environment.ProcessorCount;
+            snap["osVersion"] = Environment.OSVersion.VersionString;
+            snap["uptimeHours"] = uptimeHours;
+            snap["installedAppsCount"] = apps.Count;
+            snap["installedApps"] = apps.Take(85).ToList();
+            snap["userFolders"] = folders;
+            snap["recentFiles"] = recentFiles.Take(12).Select(x => x.Value).ToList();
             return snap;
         }
 
@@ -3006,6 +3357,9 @@ namespace PcPilotHost
                 else target = raw;
             }
 
+            // Record foreground HWND before launch so we can detect when the new app actually takes focus!
+            IntPtr prevHwnd = Win32.GetForegroundWindow();
+
             // Launch silently detached (zero console spam from VS Code / Electron / etc.)
             bool isUri = target.Contains("://") || (target.EndsWith(":") && !target.Contains("\\"));
             if (!isUri && File.Exists(target) && target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
@@ -3029,18 +3383,40 @@ namespace PcPilotHost
                 Process.Start(new ProcessStartInfo { FileName = target, UseShellExecute = true });
             }
 
-            // Poll briefly for the new window to come to front
+            // Poll up to 2.4s waiting for a NEW foreground window (or actively focus the launched app!)
+            string hint = Path.GetFileNameWithoutExtension(target).ToLowerInvariant();
+            if (isUri || string.IsNullOrEmpty(hint)) hint = lower;
+            bool focused = false;
             Dictionary<string, object> win = GetActiveWindowInfo();
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 14; i++)
             {
-                Thread.Sleep(220);
+                Thread.Sleep(160);
+                IntPtr fg = Win32.GetForegroundWindow();
+                uint fgPid; Win32.GetWindowThreadProcessId(fg, out fgPid);
                 win = GetActiveWindowInfo();
-                if (!string.IsNullOrEmpty(win["title"].ToString()) && win["process"].ToString().ToLowerInvariant() != "pc_pilot_host")
+                string wp = (win["process"] ?? "").ToString().ToLowerInvariant();
+                string wt = (win["title"] ?? "").ToString().ToLowerInvariant();
+                if (fg != IntPtr.Zero && fg != prevHwnd && (int)fgPid != _selfPid && !string.IsNullOrEmpty(wt))
+                {
+                    focused = true;
                     break;
+                }
+                if (i == 6 && !isUri && hint.Length >= 3)
+                {
+                    // App may have opened in background (e.g. modern Notepad or existing instance) — bring it to front!
+                    var fRes = FocusWindow(hint);
+                    if (fRes.ContainsKey("ok") && Convert.ToBoolean(fRes["ok"]))
+                    {
+                        win = GetActiveWindowInfo();
+                        focused = true;
+                        break;
+                    }
+                }
             }
             return new Dictionary<string, object> {
-                { "ok", true }, { "launched", target },
-                { "activeWindow", win["title"] }, { "activeProcess", win["process"] }
+                { "ok", true }, { "launched", target }, { "focused", focused },
+                { "activeWindow", win["title"] }, { "activeProcess", win["process"] },
+                { "note", focused ? "App is open and focused." : "App launched, but foreground window is still '" + win["title"] + "'. Call window_control(focus) before typing!" }
             };
         }
 

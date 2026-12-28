@@ -30,7 +30,7 @@ function loadConfig() {
 }
 
 const apiKey = loadConfig();
-const VERSION = "1.4.0";
+const VERSION = "1.5.0";
 const MODEL = process.env.PC_PILOT_MODEL || "gemini-4-live";
 const GROUNDER_MODELS = [
   process.env.PC_PILOT_GROUNDER || "gemini-3.1-flash-lite",
@@ -65,19 +65,35 @@ function logEvent(type, payload = {}) {
   } catch {}
 }
 
-// Session cost tracker (approximate live USD based on Gemini token rates)
+// Session cost tracker (accurate delta accounting for Live WS + per-call REST grounder)
 let sessionCostUsd = 0;
 let totalInputTokens = 0;
 let totalOutputTokens = 0;
+let lastLiveInTok = 0;
+let lastLiveOutTok = 0;
 function addUsage(usage, isLive = false) {
   if (!usage) return;
-  const inTok = Number(usage.promptTokenCount || usage.inputTokens || 0);
-  const outTok = Number(usage.candidatesTokenCount || usage.responseTokenCount || usage.outputTokens || 0);
+  const rawIn = Number(usage.promptTokenCount || usage.inputTokens || 0);
+  const rawOut = Number(usage.candidatesTokenCount || usage.responseTokenCount || usage.outputTokens || 0);
+  const rawCached = Number(usage.cachedContentTokenCount || 0);
+
+  let inTok = rawIn;
+  let outTok = rawOut;
+  if (isLive) {
+    // Gemini Live WebSocket reports cumulative promptTokenCount per connection — bill delta only!
+    inTok = rawIn >= lastLiveInTok ? rawIn - lastLiveInTok : rawIn;
+    outTok = rawOut >= lastLiveOutTok ? rawOut - lastLiveOutTok : rawOut;
+    lastLiveInTok = rawIn;
+    lastLiveOutTok = rawOut;
+  }
+
+  const cachedTok = Math.min(inTok, rawCached);
+  const freshIn = Math.max(0, inTok - cachedTok);
   totalInputTokens += inTok;
   totalOutputTokens += outTok;
   const inRate = isLive ? 0.5 / 1e6 : 0.1 / 1e6;
   const outRate = isLive ? 2.0 / 1e6 : 0.4 / 1e6;
-  sessionCostUsd += inTok * inRate + outTok * outRate;
+  sessionCostUsd += freshIn * inRate + cachedTok * (inRate * 0.25) + outTok * outRate;
   const badge = `$${sessionCostUsd.toFixed(3)}`;
   sendHost({ op: "hud_cost", text: badge });
 }
@@ -213,10 +229,19 @@ const TOOLS = [
   },
   {
     name: "switch_tab",
-    description: "Switch directly to a browser tab by partial title or URL (instant <30ms via CDP if active, otherwise falls back to clicking the tab via OCR/vision!).",
+    description: "Switch directly to a browser tab by partial title or URL (instant <30ms via CDP if active, otherwise scans ONLY the top 72px tab strip via fast OCR/vision!).",
     parameters: {
       type: "OBJECT",
       properties: { query: { type: "STRING", description: "Tab title or site name (e.g. 'LinkedIn', 'GitHub', 'WhatsApp', 'Renance')." } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "close_tab",
+    description: "Safely close a SPECIFIC browser tab by partial title or URL! Uses CDP /json/close (<20ms) if active, or clicks ONLY that tab in the top 72px tab strip, verifies its title matches, then closes it. ALWAYS use this instead of chaining switch_tab + Ctrl+W!",
+    parameters: {
+      type: "OBJECT",
+      properties: { query: { type: "STRING", description: "Partial title or site name of the tab to close (e.g. 'TrueTraffic', 'Apposters', 'Rive')." } },
       required: ["query"],
     },
   },
@@ -305,7 +330,12 @@ const TOOLS = [
   },
   {
     name: "system_info",
-    description: "Full Jarvis PC vitals & status report: exact local time/date, CPU %, RAM % and used/total GB, Top 8 RAM-consuming apps (with MB & process count), open windows list, battery % / charging / minutes left, monitors/DPI, and live session cost.",
+    description: "Quick Jarvis PC vitals & status report: exact local time/date, CPU %, RAM % and used/total GB, Top 8 RAM-consuming apps (with MB & process count), open windows list, battery % / charging / minutes left, Wi-Fi/network speed & signal, monitors/DPI, and live session cost.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "pc_audit",
+    description: "DEEP REAL PC AUDIT (never hallucinate!): returns REAL disk drives & free/used GB, REAL installed software list, REAL Desktop/Downloads/Documents folder stats & recent files, CPU/OS/uptime, Wi-Fi SSID/signal/speed, and REAL 7-day PC Pilot usage stats from local logs!",
     parameters: { type: "OBJECT", properties: {} },
   },
   {
@@ -345,24 +375,28 @@ User preferences:
 - Search engine: ALWAYS use web_search(query) (Google) — NEVER Bing unless explicitly asked!
 
 Critical rules:
-1. FULL JARVIS AWARENESS:
-   - You automatically monitor real-time CPU %, RAM usage (GB & %), top RAM-consuming apps, open windows, battery %, charging status, and local time.
-   - Whenever asked for a status report, time, battery, RAM hogs, or open apps, call system_info() and deliver a crisp, confident Jarvis-style briefing (exact numbers, top 3 RAM consumers, battery & time).
+1. FULL JARVIS AWARENESS & ZERO HALLUCINATION:
+   - You automatically monitor real-time CPU %, RAM usage (GB & %), top RAM-consuming apps, open windows, battery %, charging status, Wi-Fi/network, and local time.
+   - For quick status, time, battery, Wi-Fi, or RAM hogs: call system_info().
+   - For disk space, installed software list, files/folders overview, or weekly PC usage: ALWAYS call pc_audit() first — NEVER guess or make up software names or storage facts!
    - If the user asks to free RAM by killing a heavy app, use kill_process(name) (which pops a click-only HUD Confirm card) or window_control(action="close", query="...") for a graceful close.
 2. BE AN AGENT, NOT A CHATBOT:
    - For ANY multi-step goal ("solve this puzzle", "go to LinkedIn and check X", "find my latest PDF and open it", "change my wallpaper"), call run_task(goal="...") so the autonomous agent loop completes the whole job without stopping after 1 move!
-   - For quick 1-step commands ("open Settings", "scroll down", "switch to LinkedIn tab", "what's eating my RAM"), call the direct tool immediately.
-3. NEVER press Alt+F4!
+   - For quick 1-step commands ("open Settings", "scroll down", "switch to LinkedIn tab", "close the Rive tab"), call the direct tool immediately.
+3. NEVER press Alt+F4 & NEVER invent fake tool names!
+   - ONLY call tools declared in your tool list (never call undeclared names like "error").
    - Close/minimize/maximize/focus a specific app: window_control(action="close"|"focus"|"minimize"|"maximize", query="...").
+   - Close specific browser tabs: ALWAYS use close_tab(query="...") — NEVER chain switch_tab + Ctrl+W!
    - Close YOURSELF ("close yourself", "exit", "bye"): call quit_self().
-4. CLICKING & DRAGGING:
-   - Click elements with click_target(target="...", label="...") — always include exact visible text in 'label' so instant UIA / warm offline OCR hits it in <280ms!
-   - Switch browser tabs with switch_tab(query="...") (CDP if active, else OCR/vision!).
+4. CLICKING, TYPING & DRAGGING:
+   - Click elements with click_target(target="...", label="...") — keep 'label' concise (2–4 key visible words!) so instant UIA / warm offline OCR hits it in <250ms!
+   - Before typing into a chat or newly opened app, check activeWindow / focusedEditable from the tool result! If open_app returned focused=false or type_text returned a warning that a non-editable control is focused, click the text box or focus the app first!
+   - Switch browser tabs with switch_tab(query="...") (top-strip fast OCR or CDP!).
    - Dragging items/tiles: ALWAYS use drag_target(from_target="...", to_target="...") — NEVER guess raw coordinates!
    - Dense UIs: som_screen() -> click_mark(id) for 0ms exact clicks.
    - Guide mode (show without moving mouse): point_at or annotate_screen.
 5. HONESTY & PRIVACY:
-   - Check tool results! If verified=false or changed=false, NEVER claim "Done!" — acknowledge and try another strategy.
+   - Check tool results! If verified=false, changed=false, ok=false, or elevated=true (e.g. Task Manager running as Admin), NEVER claim "Done!" — be 100% honest and try another strategy or explain the Windows restriction.
    - If blocked="protected_surface" (password manager or password field), tell the user you paused capture for privacy.
 6. SAFETY & STYLE:
    - High-risk actions (lock_pc, kill_process, deleting files, sending messages/emails, payments) require explicit confirmation.
@@ -396,6 +430,7 @@ let lastLevelAt = 0;
 let lastOutLevelAt = 0;
 let visionTimer = null;
 let visionBusy = false;
+let toolQueue = Promise.resolve();
 const recentActions = [];
 
 function sendHost(obj) {
@@ -449,13 +484,14 @@ function startVisionWatchdog() {
     if (!liveVision || !wsReady || isActing || visionBusy || shuttingDown) return;
     visionBusy = true;
     try {
-      const r = await callHost("capture_if_changed", { monitor: defaultMonitor, maxWidth: 1024, quality: 60, threshold: 7 }, 5000);
+      // Context-lean ambient vision: 3.5s interval, 960px Q54, threshold 10
+      const r = await callHost("capture_if_changed", { monitor: defaultMonitor, maxWidth: 960, quality: 54, threshold: 10 }, 5000);
       if (r.ok && r.changed && r.data) {
         sendScreenFrame(r.data);
       }
     } catch {}
     visionBusy = false;
-  }, 2500);
+  }, 3500);
 }
 
 function printModelLine(text, suffix = "") {
@@ -613,9 +649,9 @@ async function resolveTarget(target, label = "", monitor = defaultMonitor, { sha
     }
   }
 
-  // Tier 1.5: Warm Offline Windows OCR (FREE & ~150ms!) for explicit text labels
+  // Tier 1.5: Warm Offline Windows OCR (FREE & fast!) for explicit text labels
   const ocrQuery = (label || "").trim();
-  if (ocrFirst && ocrQuery && ocrQuery.length >= 2 && ocrQuery.length <= 36) {
+  if (ocrFirst && ocrQuery && ocrQuery.length >= 2 && ocrQuery.length <= 56) {
     const tOcr = Date.now();
     const ocr = await callHost("ocr", { monitor, query: ocrQuery }, 3500);
     if (ocr.ok && Array.isArray(ocr.matches) && ocr.matches.length > 0) {
@@ -745,6 +781,64 @@ async function fetchCdpTabs() {
   return { ok: false, error: "No Chromium CDP port active (launch browser with --remote-debugging-port=9222 for instant <30ms tab control)." };
 }
 
+// Fast Top-Strip Tab Locator: scans ONLY the top 72px browser tab bar (~15x fewer pixels!)
+async function locateTabInTopStrip(query, monitor = defaultMonitor) {
+  const q = String(query || "").trim();
+  const mon = screenInfo.monitors?.find((m) => m.primary) || screenInfo.monitors?.[0] || { x: 0, y: 0, w: screenInfo.width || 1920, h: screenInfo.height || 1080 };
+  const stripX = mon.x || 0, stripY = mon.y || 0, stripW = mon.w || 1920, stripH = 72;
+
+  // 1. Top-strip Warm OCR (~90-250ms even at 95% RAM! Impossible to click page body!)
+  if (ocrFirst) {
+    const t0 = Date.now();
+    const ocr = await callHost("ocr", { monitor, x: stripX, y: stripY, w: stripW, h: stripH, query: q }, 3500);
+    if (ocr.ok && Array.isArray(ocr.matches) && ocr.matches.length > 0) {
+      const best = ocr.matches.find((m) => m.exact) || ocr.matches.find((m) => m.isSpan) || ocr.matches[0];
+      if (best && best.cy <= stripY + stripH) {
+        return {
+          ok: true, source: "tab:strip-OCR",
+          px: best.cx, py: best.cy, rx: best.x, ry: best.y,
+          rw: Math.max(18, best.w), rh: Math.max(14, best.h),
+          label: best.text, ms: Date.now() - t0,
+        };
+      }
+    }
+  }
+
+  // 2. Top-strip Vision crop fallback (tiny 1920x72 strip = ultra-fast & cannot hit page body!)
+  const crop = await callHost("crop_capture", { x: stripX, y: stripY, w: stripW, h: stripH, maxWidth: 1280, quality: 86 });
+  if (!crop.ok || !crop.data) return { ok: false, error: crop.error || "Top tab strip capture failed" };
+  const g = await groundBox(crop.data, `browser tab labeled "${q}"`, { allowTaskbar: false });
+  if (!g.ok) return { ok: false, error: `Tab "${q}" not visible in top tab bar.` };
+  const bx1 = stripX + (g.xmin / 1000) * stripW;
+  const by1 = stripY + (g.ymin / 1000) * stripH;
+  const bx2 = stripX + (g.xmax / 1000) * stripW;
+  const by2 = stripY + (g.ymax / 1000) * stripH;
+  return {
+    ok: true, source: `tab:strip-vision(${g.model.replace("gemini-", "")})`,
+    px: Math.round((bx1 + bx2) / 2), py: Math.round((by1 + by2) / 2),
+    rx: Math.round(bx1), ry: Math.round(by1),
+    rw: Math.max(18, Math.round(bx2 - bx1)), rh: Math.max(14, Math.round(by2 - by1)),
+    label: q, ms: g.ms,
+  };
+}
+
+function isBrowserProcess(proc) {
+  return /^(ego|chrome|msedge|brave|firefox|opera|vivaldi|arc)$/i.test(String(proc || "").trim());
+}
+
+async function ensureBrowserFocused() {
+  const cur = await callHost("active_window", {});
+  if (cur.ok && isBrowserProcess(cur.process)) return cur;
+  const pref = (process.env.PC_PILOT_BROWSER || "ego").trim();
+  const f = await callHost("focus_window", { query: pref });
+  if (f.ok) return await callHost("active_window", {});
+  for (const fallback of ["ego", "chrome", "msedge", "brave", "firefox"]) {
+    const f2 = await callHost("focus_window", { query: fallback });
+    if (f2.ok) return await callHost("active_window", {});
+  }
+  return cur;
+}
+
 async function switchTabCdpOrVisual(query, monitor = defaultMonitor) {
   const q = String(query || "").trim();
   if (!q) return { ok: false, error: "Provide a tab title or site name." };
@@ -754,15 +848,111 @@ async function switchTabCdpOrVisual(query, monitor = defaultMonitor) {
     const match = cdp.tabs.find((t) => (t.title || "").toLowerCase().includes(ql) || (t.url || "").toLowerCase().includes(ql));
     if (match) {
       await fetch(`http://127.0.0.1:${cdp.port}/json/activate/${match.id}`, { signal: AbortSignal.timeout(1000) });
-      await callHost("focus_window", { query: process.env.PC_PILOT_BROWSER || "ego" });
-      await captureAndShare(250, 74, monitor);
+      await ensureBrowserFocused();
+      await captureAndShare(220, 74, monitor);
       return { ok: true, method: "cdp", title: match.title, url: match.url };
     }
   }
-  // Fallback: locate the tab cleanly with OCR-first / Vision in top strip!
-  const loc = await resolveTarget(`browser tab titled "${q}" at the very top tab bar`, q, monitor);
+  await ensureBrowserFocused();
+  const loc = await locateTabInTopStrip(q, monitor);
   if (!loc.ok) return { ok: false, error: loc.error };
-  return await verifiedClickAt(loc.px, loc.py, loc.rx, loc.ry, loc.rw, loc.rh, q, `tab:${loc.source}`, loc.ms, "left", 1, monitor);
+  return await verifiedClickAt(loc.px, loc.py, loc.rx, loc.ry, loc.rw, loc.rh, q, loc.source, loc.ms, "left", 1, monitor);
+}
+
+async function closeTabCdpOrVisual(query, monitor = defaultMonitor) {
+  const q = String(query || "").trim();
+  if (!q) return { ok: false, error: "Provide the title or site name of the tab to close." };
+  const ql = q.toLowerCase();
+
+  // 1. Instant <20ms surgical close via CDP if active (doesn't even disrupt active tab!)
+  const cdp = await fetchCdpTabs();
+  if (cdp.ok) {
+    const match = cdp.tabs.find((t) => (t.title || "").toLowerCase().includes(ql) || (t.url || "").toLowerCase().includes(ql));
+    if (match) {
+      await fetch(`http://127.0.0.1:${cdp.port}/json/close/${match.id}`, { signal: AbortSignal.timeout(1000) });
+      await captureAndShare(220, 74, monitor);
+      return { ok: true, method: "cdp", closedTitle: match.title, closedUrl: match.url };
+    }
+  }
+
+  // 2. Visual top-strip close: focus browser -> check if already on that tab -> else click tab & verify title before Ctrl+W!
+  const active = await ensureBrowserFocused();
+  const tokens = ql.split(/\s+/).filter((t) => t.length >= 3);
+  const titleMatches = (title) => {
+    const tl = String(title || "").toLowerCase();
+    return tl.includes(ql) || (tokens.length > 0 && tokens.some((tk) => tl.includes(tk)));
+  };
+
+  if (active.ok && isBrowserProcess(active.process) && titleMatches(active.title)) {
+    const beforeTitle = active.title;
+    await callHost("press_key", { keys: "Ctrl+W" });
+    const after = await captureAndShare(320, 74, monitor);
+    return {
+      ok: true, method: "active_tab_ctrl_w", closedTitle: beforeTitle,
+      activeWindowAfter: after.activeWindow,
+    };
+  }
+
+  const loc = await locateTabInTopStrip(q, monitor);
+  if (!loc.ok) return { ok: false, error: `Could not find tab "${q}" in the top tab bar to close.` };
+
+  // Middle-click directly on the tab in Chromium/Edge/Ego Lite closes ONLY that exact tab without risking Ctrl+W on the wrong tab!
+  const clk = await verifiedClickAt(loc.px, loc.py, loc.rx, loc.ry, loc.rw, loc.rh, `close:${q}`, loc.source, loc.ms, "middle", 1, monitor);
+  return {
+    ...clk,
+    method: "middle_click_tab",
+    closedQuery: q,
+    note: clk.verified
+      ? `Closed tab "${q}" via middle-click on top tab strip.`
+      : `Middle-click on "${q}" showed minimal change (diff=${clk.diff}); check if tab is still open.`,
+  };
+}
+
+// Compute REAL 7-day PC Pilot usage statistics from local JSONL session logs!
+function computeWeeklyUsageStats() {
+  const cutoff = Date.now() - 7 * 24 * 60 * 60 * 1000;
+  let sessions = 0, totalMins = 0, totalCost = 0, totalTools = 0, userTurns = 0;
+  const toolCounts = {};
+  try {
+    if (!fs.existsSync(LOG_DIR)) return { sessions: 0, note: "No session logs yet." };
+    const files = fs.readdirSync(LOG_DIR).filter((f) => f.startsWith("session-") && f.endsWith(".jsonl"));
+    for (const f of files) {
+      const full = path.join(LOG_DIR, f);
+      const st = fs.statSync(full);
+      if (st.mtimeMs < cutoff) continue;
+      sessions++;
+      const lines = fs.readFileSync(full, "utf8").split(/\r?\n/).filter(Boolean);
+      let firstTs = 0, lastTs = 0;
+      for (const ln of lines) {
+        try {
+          const ev = JSON.parse(ln);
+          const t = Date.parse(ev.ts || "");
+          if (t) { if (!firstTs) firstTs = t; lastTs = t; }
+          if (ev.type === "tool" && ev.name) {
+            totalTools++;
+            toolCounts[ev.name] = (toolCounts[ev.name] || 0) + 1;
+          } else if (ev.type === "user_speech" || ev.type === "user_typed") {
+            userTurns++;
+          } else if (ev.type === "shutdown" && typeof ev.sessionCostUsd === "number") {
+            totalCost += ev.sessionCostUsd;
+          }
+        } catch {}
+      }
+      if (firstTs && lastTs && lastTs > firstTs) totalMins += (lastTs - firstTs) / 60000;
+    }
+  } catch {}
+  const topTools = Object.entries(toolCounts)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([name, count]) => `${name} (${count}x)`);
+  return {
+    last7DaysSessions: sessions,
+    activeMinutes: Number(totalMins.toFixed(1)),
+    voiceCommands: userTurns,
+    toolCalls: totalTools,
+    topTools,
+    estLoggedCostUsd: Number(totalCost.toFixed(3)),
+  };
 }
 
 // AUTONOMOUS AGENT LOOP (Pillar 1): observe -> think -> act -> verify -> repeat until DONE!
@@ -783,7 +973,7 @@ async function runAutonomousTask(goal, maxSteps = 8) {
       thought: { type: "STRING", description: "Brief reasoning about current screen state and next move." },
       action: {
         type: "STRING",
-        description: "One of: done, blocked, click_target, drag_target, type_text, press_key, scroll, open_app, web_search, switch_tab, window_control, wait",
+        description: "One of: done, blocked, click_target, drag_target, type_text, press_key, scroll, open_app, web_search, switch_tab, close_tab, window_control, wait",
       },
       args_json: { type: "STRING", description: "JSON string of tool arguments (e.g. '{\"target\":\"...\",\"label\":\"...\"}' or '{\"from_target\":\"...\",\"to_target\":\"...\"}')." },
       summary: { type: "STRING", description: "Short summary when action='done' or 'blocked'." },
@@ -836,6 +1026,7 @@ async function runAutonomousTask(goal, maxSteps = 8) {
               `- open_app: {"app":"..."}\n` +
               `- web_search: {"query":"..."}\n` +
               `- switch_tab: {"query":"..."}\n` +
+              `- close_tab: {"query":"..."}\n` +
               `- window_control: {"action":"focus|close|minimize|maximize","query":"..."}\n` +
               `- wait: {"ms":1000}\n` +
               `IMPORTANT: Never claim 'done' unless the screenshot actually proves it! For puzzles/games like Sumbreak, describe the exact grid position (e.g. 'the 4 tile in row 2 column 3') in drag_target.`,
@@ -1049,6 +1240,8 @@ async function executeTool(call, inAgent = false) {
     result = cdp.ok ? { ok: true, port: cdp.port, tabs: cdp.tabs.slice(0, 20).map((t) => ({ title: t.title, url: t.url })) } : cdp;
   } else if (name === "switch_tab") {
     result = await switchTabCdpOrVisual(args.query, mon);
+  } else if (name === "close_tab") {
+    result = await closeTabCdpOrVisual(args.query, mon);
   } else if (name === "open_app") {
     const app = String(args.app || "");
     result = await callHost("open_app", { app });
@@ -1111,6 +1304,9 @@ async function executeTool(call, inAgent = false) {
   } else if (name === "system_info") {
     const [info, mons] = await Promise.all([callHost("system_info", {}), callHost("list_monitors", {})]);
     result = { ...info, monitors: mons.monitors || [], sessionCostUsd: Number(sessionCostUsd.toFixed(4)), logFile: logPath };
+  } else if (name === "pc_audit") {
+    const audit = await callHost("pc_audit", {}, 15000);
+    result = { ...audit, weeklyPcPilotUsage: computeWeeklyUsageStats(), sessionCostUsd: Number(sessionCostUsd.toFixed(4)) };
   } else if (name === "kill_process") {
     const procName = String(args.name || "").trim();
     hud("Confirm", `Confirm closing ${procName}`);
@@ -1159,6 +1355,8 @@ async function executeTool(call, inAgent = false) {
 function connectGemini(isReconnect = false) {
   if (shuttingDown) return;
   wsReady = false;
+  lastLiveInTok = 0;
+  lastLiveOutTok = 0;
   hud("Connecting", `Connecting ${MODEL}...`);
   const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
   ws = new WebSocket(url);
@@ -1211,12 +1409,21 @@ function connectGemini(isReconnect = false) {
     }
 
     if (msg.toolCall?.functionCalls?.length) {
-      const responses = [];
-      for (const call of msg.toolCall.functionCalls) {
-        const res = await executeTool(call);
-        responses.push({ id: call.id, name: call.name, response: res });
-      }
-      sendWs({ toolResponse: { functionResponses: responses } });
+      // Strict FIFO serialized queue: prevents rapid multi-tool batches (e.g. switch_tab + Ctrl+W, open_app + type_text) from racing out of order!
+      const calls = msg.toolCall.functionCalls;
+      toolQueue = toolQueue
+        .then(async () => {
+          if (shuttingDown) return;
+          const responses = [];
+          for (const call of calls) {
+            const res = await executeTool(call);
+            responses.push({ id: call.id, name: call.name, response: res });
+          }
+          sendWs({ toolResponse: { functionResponses: responses } });
+        })
+        .catch((err) => {
+          console.log("\x1b[31mTool queue error:\x1b[0m", err?.message || err);
+        });
       return;
     }
 

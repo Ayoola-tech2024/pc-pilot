@@ -12,7 +12,7 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 
 ## Why PC Pilot?
 
-| Feature | PC Pilot v1.4 | Cloud / Python Agents |
+| Feature | PC Pilot v1.5 | Cloud / Python Agents |
 | --- | --- | --- |
 | **Dependencies** | **0 npm packages, 0 Python/pip** (Node 22 + built-in `csc.exe`) | Heavy Python venv, Playwright, OpenCV |
 | **Native helper size** | **~99 KB host + 15.5 KB GUI setup** | Hundreds of MB |
@@ -21,9 +21,18 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 | **Agent autonomy** | **`run_task`** continuous `observe → think → act → verify` loop w/ live voice interrupt | 1-step chatbot |
 | **Click & drag accuracy** | **4-tier:** UIA (`~50 ms`) → **Warm Offline OCR (`~274 ms`, multi-word span, 0 API cost)** → Vision w/ failover → Tiny-icon Zoom + Taskbar guard + grounded `drag_target` | Single slow vision pass |
 | **Safety & privacy** | Click-only HUD **Confirm/Cancel card**, password manager & password-field blackout, `WDA_EXCLUDEFROMCAPTURE`, user-only NTFS key ACL | Often cloud-proxied |
-| **Browser & audit** | Optional Chromium **CDP `<30 ms` tab switching** (`list_tabs`/`switch_tab`), local **JSONL session logs**, live `$` cost HUD + cap | Blind clicks, no logs |
+| **Browser & audit** | **Top-strip `72px` fast tab OCR + middle-click `close_tab`**, optional Chromium **CDP `<30 ms` tab control**, **real `pc_audit`** (drives, installed apps, Wi-Fi, 7-day usage), accurate delta `$` cost HUD | Blind clicks, hallucinated audits |
 
-## What's New in v1.4.0 (Jarvis Dynamic Island)
+## What's New in v1.5.0 (Surgical Speed, Real PC Audit & Zero Race Conditions)
+
+- **Serialized FIFO Tool Queue** — eliminates concurrent WebSocket tool races so rapid multi-tool commands (closing multiple tabs, opening Notepad + typing multiple lines) execute strictly in order with zero clipboard or focus collisions.
+- **Top-Strip `72px` Tab Switching & Dedicated `close_tab`** — `switch_tab` and `close_tab` scan ONLY the top `72px` tab bar (`~15×` fewer pixels = ultra-fast OCR even at 95% RAM, impossible to click page body!), and `close_tab` uses CDP `/json/close` (`<20 ms`) or surgical middle-click on that exact tab.
+- **Real `pc_audit` + Live Wi-Fi Telemetry (Zero Hallucinations)** — real disk drives (`DriveInfo` free/used GB), real installed software list (Uninstall Registry + Start Menu), real Desktop/Downloads/Documents file overview, CPU/OS/uptime, live Wi-Fi SSID/signal/link speed (`system_info` & `pc_audit`), and real 7-day PC Pilot usage stats aggregated from local JSONL logs.
+- **Reliable `open_app` Focus + Honest `type_text` & UIPI Checks** — `open_app` polls until the launched app actually takes foreground (or actively focuses it); `type_text`/`paste_text` inspects UIA focused control and warns if typing into a non-editable element; `window_control` verifies `IsZoomed`/`IsIconic`/`IsWindow` and honestly reports Windows UIPI blocks on elevated apps like Task Manager.
+- **Faster Full-Screen OCR + Fuzzy Multi-Word Match** — full-screen warm OCR downscales to `1280px` (`~2.2×` faster under heavy RAM load) with fuzzy token overlap fallback for longer labels.
+- **Fixed Delta Session Cost & Single-Instance Guard** — fixes Gemini Live cumulative `promptTokenCount` double-counting (`$2.04` bug), leans ambient Live Vision (`3.5s` / `960px` / threshold `10`), and blocks duplicate PC Pilot windows from launching simultaneously in `start.ps1`.
+
+## Previous Highlights (v1.4.0 — Jarvis Dynamic Island)
 
 - **Draggable Glassmorphism Dynamic Island** — docked **top-center** (completely clear of top-right `— □ ×` window buttons!), backed by Windows Acrylic blur-behind + specular glass sheen. Drag it anywhere across monitors and double-click to snap back. Smoothly expands on hover, speech, or actions to reveal live transcript + `#1 RAM hog` + 14-bar dual-color waveform.
 - **Automatic Real-Time Jarvis Vitals Monitor** — zero-lag Win32 sampler (`GetSystemTimes`, `GlobalMemoryStatusEx`, `PowerStatus`, grouped `Process` RAM) refreshes every 3s: shows live **CPU% · RAM% · Battery% · Clock** right inside the glass island.

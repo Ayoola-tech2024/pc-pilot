@@ -109,6 +109,38 @@ namespace PcPilotHost
         [StructLayout(LayoutKind.Sequential)] public struct POINT { public int X; public int Y; }
         [StructLayout(LayoutKind.Sequential)] public struct SIZE { public int cx; public int cy; }
         [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct MEMORYSTATUSEX
+        {
+            public uint dwLength;
+            public uint dwMemoryLoad;
+            public ulong ullTotalPhys;
+            public ulong ullAvailPhys;
+            public ulong ullTotalPageFile;
+            public ulong ullAvailPageFile;
+            public ulong ullTotalVirtual;
+            public ulong ullAvailVirtual;
+            public ulong ullAvailExtendedVirtual;
+        }
+        [StructLayout(LayoutKind.Sequential)] public struct FILETIME { public uint dwLowDateTime; public uint dwHighDateTime; }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct AccentPolicy
+        {
+            public int AccentState;
+            public int AccentFlags;
+            public uint GradientColor;
+            public int AnimationId;
+        }
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WindowCompositionAttributeData
+        {
+            public int Attribute;
+            public IntPtr Data;
+            public int SizeOfData;
+        }
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+        [DllImport("kernel32.dll", SetLastError = true)] public static extern bool GetSystemTimes(out FILETIME lpIdleTime, out FILETIME lpKernelTime, out FILETIME lpUserTime);
+        [DllImport("user32.dll")] public static extern int SetWindowCompositionAttribute(IntPtr hwnd, ref WindowCompositionAttributeData data);
         [StructLayout(LayoutKind.Sequential, Pack = 1)]
         public struct BLENDFUNCTION
         {
@@ -378,20 +410,33 @@ namespace PcPilotHost
 
     class HudPill : Form
     {
+        private const int CompactW = 412, CompactH = 44;
+        private const int ExpandedW = 568, ExpandedH = 72;
+
         private string _state = "Connecting", _text = "Starting PC Pilot...";
+        private string _costText = "";
+        private int _cpuPct = 0, _ramPct = 0, _battPct = -1;
+        private bool _charging = false;
+        private string _topRamText = "";
         private Color _dotColor = Color.FromArgb(56, 189, 248);
         private float _level = 0f;
         private bool _isOutputLevel = false;
         private readonly float[] _bars = new float[14];
-        private System.Windows.Forms.Timer _waveTimer;
+        private System.Windows.Forms.Timer _animTimer;
         private Rectangle _monitorBounds;
 
         private int _hoverBtn = 0; // 0=none, 1=mute, 2=stop
+        private bool _hovered = false;
         private bool _muted = false;
+        private bool _dragging = false;
+        private bool _userDragged = false;
+        private System.Drawing.Point _dragOffset;
+        private float _curW = CompactW, _curH = CompactH;
+        private int _lastRegW = 0, _lastRegH = 0;
         public Action<string> OnButtonClick;
 
-        private Rectangle MuteRect { get { return new Rectangle(Width - 78, 14, 26, 26); } }
-        private Rectangle StopRect { get { return new Rectangle(Width - 46, 14, 26, 26); } }
+        private Rectangle MuteRect { get { return new Rectangle(Width - 72, 9, 26, 26); } }
+        private Rectangle StopRect { get { return new Rectangle(Width - 40, 9, 26, 26); } }
 
         public HudPill()
         {
@@ -399,25 +444,104 @@ namespace PcPilotHost
             ShowInTaskbar = false;
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
-            Size = new System.Drawing.Size(486, 54);
-            BackColor = Color.FromArgb(15, 23, 42);
+            Size = new System.Drawing.Size(CompactW, CompactH);
+            BackColor = Color.FromArgb(12, 18, 34);
             DoubleBuffered = true;
-            Opacity = 0.95;
-            _monitorBounds = Screen.PrimaryScreen != null ? Screen.PrimaryScreen.Bounds : new Rectangle(0, 0, Win32.GetSystemMetrics(Win32.SM_CXSCREEN), Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
-            Location = new System.Drawing.Point(_monitorBounds.Right - Width - 22, _monitorBounds.Top + 18);
-            _waveTimer = new System.Windows.Forms.Timer { Interval = 45 };
-            _waveTimer.Tick += (s, e) => {
-                bool active = _level > 0.02f;
-                for (int i = 0; i < _bars.Length - 1; i++)
+            Opacity = 0.90; // Glass translucency backed by Windows Acrylic blur
+            _monitorBounds = Screen.PrimaryScreen != null
+                ? Screen.PrimaryScreen.Bounds
+                : new Rectangle(0, 0, Win32.GetSystemMetrics(Win32.SM_CXSCREEN), Win32.GetSystemMetrics(Win32.SM_CYSCREEN));
+            Location = new System.Drawing.Point(_monitorBounds.Left + (_monitorBounds.Width - CompactW) / 2, _monitorBounds.Top + 10);
+
+            _animTimer = new System.Windows.Forms.Timer { Interval = 36 };
+            _animTimer.Tick += OnAnimTick;
+        }
+
+        private bool ShouldExpand()
+        {
+            if (_hovered || _dragging) return true;
+            string s = (_state ?? "").ToLowerInvariant();
+            if (s.Contains("speak") || s.Contains("act") || s.Contains("think") || s.Contains("confirm")) return true;
+            return false;
+        }
+
+        private void OnAnimTick(object sender, EventArgs e)
+        {
+            bool dirty = false;
+            bool activeWave = _level > 0.02f;
+            for (int i = 0; i < _bars.Length - 1; i++)
+            {
+                _bars[i] = _bars[i + 1];
+                if (_bars[i] > 0.02f) activeWave = true;
+            }
+            _bars[_bars.Length - 1] = _level;
+            _level *= 0.68f;
+            if (_level < 0.02f) _level = 0f;
+            if (activeWave) dirty = true;
+
+            float targetW = ShouldExpand() ? ExpandedW : CompactW;
+            float targetH = ShouldExpand() ? ExpandedH : CompactH;
+            if (Math.Abs(_curW - targetW) > 0.6f || Math.Abs(_curH - targetH) > 0.6f)
+            {
+                int centerX = Left + Width / 2;
+                _curW += (targetW - _curW) * 0.28f;
+                _curH += (targetH - _curH) * 0.28f;
+                if (Math.Abs(_curW - targetW) <= 0.8f) _curW = targetW;
+                if (Math.Abs(_curH - targetH) <= 0.8f) _curH = targetH;
+                int nw = (int)Math.Round(_curW);
+                int nh = (int)Math.Round(_curH);
+                int nx = centerX - nw / 2;
+                Rectangle vb = Screen.FromPoint(new System.Drawing.Point(centerX, Top + 10)).Bounds;
+                nx = Math.Max(vb.Left + 8, Math.Min(vb.Right - nw - 8, nx));
+                SetBounds(nx, Top, nw, nh);
+                UpdatePillRegion();
+                dirty = true;
+            }
+            if (dirty) Invalidate();
+        }
+
+        private void UpdatePillRegion()
+        {
+            if (Width == _lastRegW && Height == _lastRegH) return;
+            _lastRegW = Width; _lastRegH = Height;
+            int radius = Math.Min(Height, 44);
+            using (var gp = CreateRoundedRect(0, 0, Width, Height, radius))
+                Region = new Region(gp);
+        }
+
+        private static GraphicsPath CreateRoundedRect(int x, int y, int w, int h, int diameter)
+        {
+            var gp = new GraphicsPath();
+            int d = Math.Max(8, Math.Min(diameter, Math.Min(w, h)));
+            gp.AddArc(x, y, d, d, 180, 90);
+            gp.AddArc(x + w - d, y, d, d, 270, 90);
+            gp.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+            gp.AddArc(x, y + h - d, d, d, 90, 90);
+            gp.CloseFigure();
+            return gp;
+        }
+
+        private void EnableAcrylicGlass()
+        {
+            try
+            {
+                var accent = new Win32.AccentPolicy
                 {
-                    _bars[i] = _bars[i + 1];
-                    if (_bars[i] > 0.02f) active = true;
+                    AccentState = 4, // ACCENT_ENABLE_ACRYLICBLURBEHIND
+                    AccentFlags = 2,
+                    GradientColor = 0xCC16100C // subtle dark slate tint (AABBGGRR)
+                };
+                int size = Marshal.SizeOf(accent);
+                IntPtr ptr = Marshal.AllocHGlobal(size);
+                try
+                {
+                    Marshal.StructureToPtr(accent, ptr, false);
+                    var data = new Win32.WindowCompositionAttributeData { Attribute = 19, SizeOfData = size, Data = ptr };
+                    Win32.SetWindowCompositionAttribute(Handle, ref data);
                 }
-                _bars[_bars.Length - 1] = _level;
-                _level *= 0.68f;
-                if (_level < 0.02f) _level = 0f;
-                if (active) Invalidate();
-            };
+                finally { Marshal.FreeHGlobal(ptr); }
+            }
+            catch { }
         }
 
         protected override CreateParams CreateParams
@@ -434,23 +558,16 @@ namespace PcPilotHost
         {
             base.OnHandleCreated(e);
             int ex = Win32.GetWindowLong(Handle, Win32.GWL_EXSTYLE);
-            // Keep interactive (no WS_EX_TRANSPARENT) so Mute/Stop are clickable while WS_EX_NOACTIVATE prevents focus steal
             Win32.SetWindowLong(Handle, Win32.GWL_EXSTYLE, (ex & ~Win32.WS_EX_TRANSPARENT) | Win32.WS_EX_LAYERED | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW | Win32.WS_EX_NOACTIVATE);
             try { Win32.SetWindowDisplayAffinity(Handle, Win32.WDA_EXCLUDEFROMCAPTURE); } catch { }
-            using (var gp = new GraphicsPath())
-            {
-                int r = Height;
-                gp.AddArc(0, 0, r, r, 90, 180);
-                gp.AddArc(Width - r, 0, r, r, 270, 180);
-                gp.CloseFigure();
-                Region = new Region(gp);
-            }
-            _waveTimer.Start();
+            EnableAcrylicGlass();
+            UpdatePillRegion();
+            _animTimer.Start();
         }
 
         protected override void Dispose(bool disposing)
         {
-            if (disposing && _waveTimer != null) { _waveTimer.Stop(); _waveTimer.Dispose(); _waveTimer = null; }
+            if (disposing && _animTimer != null) { _animTimer.Stop(); _animTimer.Dispose(); _animTimer = null; }
             base.Dispose(disposing);
         }
 
@@ -463,14 +580,46 @@ namespace PcPilotHost
             Invalidate();
         }
 
+        public void SetVitals(int cpuPct, int ramPct, int battPct, bool charging, string topRamText)
+        {
+            if (InvokeRequired) { try { BeginInvoke((Action)(() => SetVitals(cpuPct, ramPct, battPct, charging, topRamText))); } catch { } return; }
+            _cpuPct = cpuPct;
+            _ramPct = ramPct;
+            _battPct = battPct;
+            _charging = charging;
+            _topRamText = topRamText ?? "";
+            Invalidate();
+        }
+
+        protected override void OnMouseEnter(EventArgs e)
+        {
+            base.OnMouseEnter(e);
+            _hovered = true;
+            Invalidate();
+        }
+
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (_dragging)
+            {
+                System.Drawing.Point screenPt = PointToScreen(e.Location);
+                int nx = screenPt.X - _dragOffset.X;
+                int ny = screenPt.Y - _dragOffset.Y;
+                int vx = Win32.GetSystemMetrics(Win32.SM_XVIRTUALSCREEN);
+                int vy = Win32.GetSystemMetrics(Win32.SM_YVIRTUALSCREEN);
+                int vw = Win32.GetSystemMetrics(Win32.SM_CXVIRTUALSCREEN);
+                int vh = Win32.GetSystemMetrics(Win32.SM_CYVIRTUALSCREEN);
+                nx = Math.Max(vx + 4, Math.Min(vx + vw - Width - 4, nx));
+                ny = Math.Max(vy + 4, Math.Min(vy + vh - Height - 4, ny));
+                Location = new System.Drawing.Point(nx, ny);
+                return;
+            }
             int hit = MuteRect.Contains(e.Location) ? 1 : (StopRect.Contains(e.Location) ? 2 : 0);
             if (hit != _hoverBtn)
             {
                 _hoverBtn = hit;
-                Cursor = hit > 0 ? Cursors.Hand : Cursors.Default;
+                Cursor = hit > 0 ? Cursors.Hand : Cursors.SizeAll;
                 Invalidate();
             }
         }
@@ -478,24 +627,47 @@ namespace PcPilotHost
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
-            if (_hoverBtn != 0) { _hoverBtn = 0; Cursor = Cursors.Default; Invalidate(); }
+            if (!_dragging) _hovered = false;
+            if (_hoverBtn != 0) { _hoverBtn = 0; Cursor = Cursors.Default; }
+            Invalidate();
         }
 
         protected override void OnMouseDown(MouseEventArgs e)
         {
             base.OnMouseDown(e);
             if (e.Button != MouseButtons.Left) return;
-            if (MuteRect.Contains(e.Location) && OnButtonClick != null) OnButtonClick("mute");
-            else if (StopRect.Contains(e.Location) && OnButtonClick != null) OnButtonClick("stop");
+            if (MuteRect.Contains(e.Location) && OnButtonClick != null) { OnButtonClick("mute"); return; }
+            if (StopRect.Contains(e.Location) && OnButtonClick != null) { OnButtonClick("stop"); return; }
+            _dragging = true;
+            _userDragged = true;
+            _dragOffset = e.Location;
+            Capture = true;
+        }
+
+        protected override void OnMouseUp(MouseEventArgs e)
+        {
+            base.OnMouseUp(e);
+            if (_dragging) { _dragging = false; Capture = false; }
+        }
+
+        protected override void OnMouseDoubleClick(MouseEventArgs e)
+        {
+            base.OnMouseDoubleClick(e);
+            if (MuteRect.Contains(e.Location) || StopRect.Contains(e.Location)) return;
+            // Double-click snaps Dynamic Island cleanly back to top-center
+            _userDragged = false;
+            Rectangle mon = Screen.FromPoint(Location).Bounds;
+            _monitorBounds = mon;
+            Location = new System.Drawing.Point(mon.Left + (mon.Width - Width) / 2, mon.Top + 10);
         }
 
         public void MoveToMonitor(Rectangle bounds)
         {
             if (InvokeRequired) { try { BeginInvoke((Action)(() => MoveToMonitor(bounds))); } catch { } return; }
-            if (bounds.Width <= 0 || bounds.Height <= 0) return;
+            if (_userDragged || bounds.Width <= 0 || bounds.Height <= 0) return;
             if (_monitorBounds == bounds) return;
             _monitorBounds = bounds;
-            Location = new System.Drawing.Point(bounds.Right - Width - 22, bounds.Top + 18);
+            Location = new System.Drawing.Point(bounds.Left + (bounds.Width - Width) / 2, bounds.Top + 10);
         }
 
         public void SetLevel(float lvl, bool isOutput)
@@ -508,8 +680,6 @@ namespace PcPilotHost
                 _isOutputLevel = isOutput;
             }
         }
-
-        private string _costText = "";
 
         public void SetCost(string costText)
         {
@@ -526,76 +696,285 @@ namespace PcPilotHost
             string s = _state.ToLowerInvariant();
             if (s.Contains("listen")) _dotColor = Color.FromArgb(34, 211, 238);
             else if (s.Contains("speak")) _dotColor = Color.FromArgb(168, 85, 247);
-            else if (s.Contains("act") || s.Contains("think") || s.Contains("plan")) _dotColor = Color.FromArgb(251, 191, 36);
+            else if (s.Contains("act") || s.Contains("think") || s.Contains("plan") || s.Contains("confirm")) _dotColor = Color.FromArgb(251, 191, 36);
             else if (s.Contains("mute") || s.Contains("pause") || s.Contains("err")) _dotColor = Color.FromArgb(248, 113, 113);
             else _dotColor = Color.FromArgb(56, 189, 248);
             Invalidate();
+        }
+
+        private static Color VitalColor(int pct, bool invertLow)
+        {
+            if (invertLow) return pct <= 15 ? Color.FromArgb(248, 113, 113) : (pct <= 25 ? Color.FromArgb(251, 191, 36) : Color.FromArgb(52, 211, 153));
+            return pct >= 88 ? Color.FromArgb(248, 113, 113) : (pct >= 72 ? Color.FromArgb(251, 191, 36) : Color.FromArgb(148, 163, 184));
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
             var g = e.Graphics;
             g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.FromArgb(15, 23, 42));
-            using (var pen = new Pen(Color.FromArgb(85, 148, 163, 184), 1.5f))
-            using (var gp = new GraphicsPath())
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+
+            // Frosted obsidian glassmorphism background gradient
+            using (var bg = new LinearGradientBrush(
+                new Rectangle(0, 0, Width, Height),
+                Color.FromArgb(230, 18, 26, 46),
+                Color.FromArgb(238, 9, 13, 25),
+                LinearGradientMode.Vertical))
             {
-                int r = Height - 2;
-                gp.AddArc(1, 1, r, r, 90, 180);
-                gp.AddArc(Width - r - 1, 1, r, r, 270, 180);
-                gp.CloseFigure();
+                g.FillRectangle(bg, 0, 0, Width, Height);
+            }
+
+            // Specular top glass highlight sheen
+            using (var sheen = new LinearGradientBrush(
+                new Rectangle(0, 0, Width, Math.Max(14, Height / 2)),
+                Color.FromArgb(46, 255, 255, 255),
+                Color.FromArgb(0, 255, 255, 255),
+                LinearGradientMode.Vertical))
+            {
+                g.FillRectangle(sheen, 1, 1, Width - 2, Math.Max(14, Height / 2));
+            }
+
+            // Subtle state-tinted glass rim
+            int diam = Math.Min(Height, 44);
+            using (var pen = new Pen(Color.FromArgb(105, _dotColor), 1.3f))
+            using (var gp = CreateRoundedRect(1, 1, Width - 3, Height - 3, diam - 2))
                 g.DrawPath(pen, gp);
-            }
-            float pulse = 1f + Math.Min(0.45f, _level * 0.6f);
-            float gs = 26f * pulse;
-            using (var glow = new SolidBrush(Color.FromArgb(70, _dotColor)))
-                g.FillEllipse(glow, 26 - gs / 2f, 27 - gs / 2f, gs, gs);
+
+            // Glowing Jarvis status orb
+            float pulse = 1f + Math.Min(0.45f, _level * 0.65f);
+            float gs = 22f * pulse;
+            using (var glow = new SolidBrush(Color.FromArgb(72, _dotColor)))
+                g.FillEllipse(glow, 22 - gs / 2f, 22 - gs / 2f, gs, gs);
             using (var dot = new SolidBrush(_dotColor))
-                g.FillEllipse(dot, 19, 20, 14, 14);
-            using (var fState = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
-            using (var fText = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel))
-            using (var bState = new SolidBrush(Color.FromArgb(226, 232, 240)))
-            using (var bText = new SolidBrush(Color.FromArgb(148, 163, 184)))
+                g.FillEllipse(dot, 16, 16, 12, 12);
+
+            bool expanded = Height >= 56;
+            string timeStr = DateTime.Now.ToString("h:mm tt");
+
+            using (var fTitle = new Font("Segoe UI", 12f, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fVital = new Font("Segoe UI Semibold", 11f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var fSub = new Font("Segoe UI", 11.5f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var bWhite = new SolidBrush(Color.FromArgb(241, 245, 249)))
+            using (var bMuted = new SolidBrush(Color.FromArgb(148, 163, 184)))
             {
-                string hdr = "PC Pilot v1.3  •  " + _state + (string.IsNullOrEmpty(_costText) ? "" : "  " + _costText);
-                g.DrawString(hdr, fState, bState, 46, 9);
-                string disp = _text.Length > 38 ? _text.Substring(0, 35) + "..." : _text;
-                g.DrawString(disp, fText, bText, 46, 28);
-            }
-            // Rolling 14-bar audio waveform (cyan for mic input, violet for AI voice output)
-            Color barColor = _isOutputLevel ? Color.FromArgb(192, 132, 252) : Color.FromArgb(34, 211, 238);
-            int wx = Width - 156;
-            int wyCenter = Height / 2;
-            using (var barBrush = new SolidBrush(barColor))
-            using (var idleBrush = new SolidBrush(Color.FromArgb(80, 148, 163, 184)))
-            {
-                for (int i = 0; i < _bars.Length; i++)
+                if (!expanded)
                 {
-                    float v = _bars[i];
-                    int bh = Math.Max(4, (int)Math.Round(4 + v * 28));
-                    int bx = wx + i * 5;
-                    int by = wyCenter - bh / 2;
-                    g.FillRectangle(v > 0.03f ? barBrush : idleBrush, bx, by, 3, bh);
+                    // Compact Dynamic Island: State + Live Vitals (CPU · RAM · BAT · Time)
+                    g.DrawString(_state, fTitle, bWhite, 38, 7);
+                    string vStr = "CPU " + _cpuPct + "%  •  RAM " + _ramPct + "%"
+                        + (_battPct >= 0 ? ("  •  " + (_charging ? "⚡" : "") + _battPct + "%") : "")
+                        + "  •  " + timeStr;
+                    Color vc = (_ramPct >= 88 || _cpuPct >= 90 || (_battPct >= 0 && _battPct <= 15 && !_charging))
+                        ? Color.FromArgb(248, 113, 113)
+                        : Color.FromArgb(165, 180, 200);
+                    using (var bv = new SolidBrush(vc))
+                        g.DrawString(vStr, fVital, bv, 38, 23);
+                }
+                else
+                {
+                    // Expanded Jarvis Island: Row 1 = Brand + State + Vitals + Cost; Row 2 = Live Transcript + Top RAM
+                    string hdr = "PC Pilot  •  " + _state + (string.IsNullOrEmpty(_costText) ? "" : "  " + _costText);
+                    g.DrawString(hdr, fTitle, bWhite, 38, 8);
+
+                    string vitals = "CPU " + _cpuPct + "%  RAM " + _ramPct + "%"
+                        + (_battPct >= 0 ? ("  " + (_charging ? "⚡" : "BAT ") + _battPct + "%") : "")
+                        + "  " + timeStr;
+                    using (var bCpu = new SolidBrush(VitalColor(Math.Max(_cpuPct, _ramPct), false)))
+                        g.DrawString(vitals, fVital, bCpu, 38, 25);
+
+                    // Divider line
+                    using (var div = new Pen(Color.FromArgb(45, 148, 163, 184), 1f))
+                        g.DrawLine(div, 16, 43, Width - 16, 43);
+
+                    string line2 = _text;
+                    if (!string.IsNullOrEmpty(_topRamText))
+                        line2 = (_text.Length > 34 ? _text.Substring(0, 31) + "..." : _text) + "   |   Top RAM: " + _topRamText;
+                    else if (line2.Length > 62)
+                        line2 = line2.Substring(0, 59) + "...";
+                    g.DrawString(line2, fSub, bMuted, 18, 49);
                 }
             }
-            // Clickable Mute button
+
+            // Dual-color live waveform (cyan mic, violet AI voice)
+            Color barColor = _isOutputLevel ? Color.FromArgb(192, 132, 252) : Color.FromArgb(34, 211, 238);
+            int barCount = expanded ? _bars.Length : 9;
+            int wx = Width - 84 - barCount * 5;
+            int wyCenter = 22;
+            using (var barBrush = new SolidBrush(barColor))
+            using (var idleBrush = new SolidBrush(Color.FromArgb(70, 148, 163, 184)))
+            {
+                int startIdx = _bars.Length - barCount;
+                for (int i = 0; i < barCount; i++)
+                {
+                    float v = _bars[startIdx + i];
+                    int bh = Math.Max(3, (int)Math.Round(3 + v * 22));
+                    g.FillRectangle(v > 0.03f ? barBrush : idleBrush, wx + i * 5, wyCenter - bh / 2, 3, bh);
+                }
+            }
+
+            // Mute button
             Rectangle mr = MuteRect;
-            Color mBg = _muted ? Color.FromArgb(190, 239, 68, 68) : (_hoverBtn == 1 ? Color.FromArgb(90, 56, 189, 248) : Color.FromArgb(45, 148, 163, 184));
+            Color mBg = _muted ? Color.FromArgb(200, 239, 68, 68) : (_hoverBtn == 1 ? Color.FromArgb(95, 56, 189, 248) : Color.FromArgb(42, 148, 163, 184));
             using (var mb = new SolidBrush(mBg)) g.FillEllipse(mb, mr);
-            using (var mp = new Pen(_muted ? Color.White : Color.FromArgb(226, 232, 240), 1.7f))
+            using (var mp = new Pen(_muted ? Color.White : Color.FromArgb(226, 232, 240), 1.6f))
             {
                 g.DrawRectangle(mp, mr.X + 10, mr.Y + 6, 6, 9);
                 g.DrawArc(mp, mr.X + 8, mr.Y + 10, 10, 8, 0, 180);
                 g.DrawLine(mp, mr.X + 13, mr.Y + 18, mr.X + 13, mr.Y + 21);
                 if (_muted) g.DrawLine(mp, mr.X + 7, mr.Y + 20, mr.X + 19, mr.Y + 6);
             }
-            // Clickable Stop button (instant audio barge-in / 2xEsc equivalent)
+
+            // Stop button
             Rectangle sr = StopRect;
-            Color sBg = _hoverBtn == 2 ? Color.FromArgb(180, 248, 113, 113) : Color.FromArgb(45, 148, 163, 184);
+            Color sBg = _hoverBtn == 2 ? Color.FromArgb(190, 248, 113, 113) : Color.FromArgb(42, 148, 163, 184);
             using (var sb = new SolidBrush(sBg)) g.FillEllipse(sb, sr);
             using (var sq = new SolidBrush(Color.FromArgb(241, 245, 249)))
                 g.FillRectangle(sq, sr.X + 9, sr.Y + 9, 8, 8);
         }
+    }
+
+    class VitalsMonitor
+    {
+        private ulong _prevIdle = 0, _prevKernel = 0, _prevUser = 0;
+        private volatile bool _running = false;
+        private Thread _thread;
+        private readonly object _lock = new object();
+        private Dictionary<string, object> _latest = new Dictionary<string, object>();
+
+        private static ulong ToU64(Win32.FILETIME ft) { return ((ulong)ft.dwHighDateTime << 32) | ft.dwLowDateTime; }
+
+        public int SampleCpuPercent()
+        {
+            Win32.FILETIME idleFt, kernFt, userFt;
+            if (!Win32.GetSystemTimes(out idleFt, out kernFt, out userFt)) return 0;
+            ulong idle = ToU64(idleFt), kern = ToU64(kernFt), user = ToU64(userFt);
+            if (_prevKernel == 0 && _prevUser == 0)
+            {
+                _prevIdle = idle; _prevKernel = kern; _prevUser = user;
+                return 0;
+            }
+            ulong dIdle = idle >= _prevIdle ? idle - _prevIdle : 0;
+            ulong dTotal = (kern >= _prevKernel ? kern - _prevKernel : 0) + (user >= _prevUser ? user - _prevUser : 0);
+            _prevIdle = idle; _prevKernel = kern; _prevUser = user;
+            if (dTotal == 0) return 0;
+            int pct = (int)Math.Round((1.0 - ((double)dIdle / dTotal)) * 100.0);
+            return Math.Max(0, Math.Min(100, pct));
+        }
+
+        public Dictionary<string, object> CollectSnapshot(List<Dictionary<string, object>> openWindows)
+        {
+            int cpu = SampleCpuPercent();
+            var mem = new Win32.MEMORYSTATUSEX { dwLength = (uint)Marshal.SizeOf(typeof(Win32.MEMORYSTATUSEX)) };
+            int ramPct = 0; double ramUsedGb = 0, ramTotalGb = 0;
+            if (Win32.GlobalMemoryStatusEx(ref mem))
+            {
+                ramPct = (int)mem.dwMemoryLoad;
+                ramTotalGb = Math.Round(mem.ullTotalPhys / (1024.0 * 1024.0 * 1024.0), 1);
+                ramUsedGb = Math.Round((mem.ullTotalPhys - mem.ullAvailPhys) / (1024.0 * 1024.0 * 1024.0), 1);
+            }
+
+            var ps = SystemInformation.PowerStatus;
+            int batt = (int)Math.Round(ps.BatteryLifePercent * 100);
+            if (batt < 0 || batt > 100) batt = -1;
+            bool charging = ps.PowerLineStatus == PowerLineStatus.Online;
+            int minsLeft = ps.BatteryLifeRemaining > 0 ? (int)Math.Round(ps.BatteryLifeRemaining / 60.0) : -1;
+
+            var byProc = new Dictionary<string, long>(StringComparer.OrdinalIgnoreCase);
+            var counts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                foreach (var p in Process.GetProcesses())
+                {
+                    try
+                    {
+                        string n = p.ProcessName;
+                        if (string.IsNullOrEmpty(n) || n == "Idle" || n == "System" || n == "Memory Compression") continue;
+                        long ws = p.WorkingSet64;
+                        if (byProc.ContainsKey(n)) { byProc[n] += ws; counts[n]++; }
+                        else { byProc[n] = ws; counts[n] = 1; }
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+            }
+            catch { }
+
+            var topRam = byProc
+                .OrderByDescending(kv => kv.Value)
+                .Take(8)
+                .Select(kv => new Dictionary<string, object> {
+                    { "name", kv.Key },
+                    { "mb", (int)Math.Round(kv.Value / (1024.0 * 1024.0)) },
+                    { "procs", counts[kv.Key] }
+                })
+                .ToList();
+
+            var openAppTitles = openWindows
+                .Take(12)
+                .Select(w => w["process"] + ": " + w["title"])
+                .ToList();
+
+            var snap = new Dictionary<string, object> {
+                { "ok", true },
+                { "localTime", DateTime.Now.ToString("dddd, MMM d yyyy h:mm tt") },
+                { "clock", DateTime.Now.ToString("h:mm tt") },
+                { "cpuPercent", cpu },
+                { "ramPercent", ramPct },
+                { "ramUsedGb", ramUsedGb },
+                { "ramTotalGb", ramTotalGb },
+                { "batteryPercent", batt >= 0 ? (object)batt : "N/A" },
+                { "charging", charging },
+                { "batteryMinsLeft", minsLeft },
+                { "topRamApps", topRam },
+                { "openWindowCount", openWindows.Count },
+                { "openWindows", openAppTitles }
+            };
+            lock (_lock) { _latest = snap; }
+            return snap;
+        }
+
+        public Dictionary<string, object> GetLatest()
+        {
+            lock (_lock) { return new Dictionary<string, object>(_latest); }
+        }
+
+        public void Start(HudPill hud, Func<List<Dictionary<string, object>>> getWindows)
+        {
+            if (_running) return;
+            _running = true;
+            SampleCpuPercent(); // seed CPU baseline
+            _thread = new Thread(() =>
+            {
+                Thread.Sleep(600);
+                while (_running)
+                {
+                    try
+                    {
+                        var snap = CollectSnapshot(getWindows());
+                        int cpu = Convert.ToInt32(snap["cpuPercent"]);
+                        int ram = Convert.ToInt32(snap["ramPercent"]);
+                        int batt = snap["batteryPercent"] is int ? (int)snap["batteryPercent"] : -1;
+                        bool chg = Convert.ToBoolean(snap["charging"]);
+                        string topTxt = "";
+                        var topList = snap["topRamApps"] as List<Dictionary<string, object>>;
+                        if (topList != null && topList.Count > 0)
+                        {
+                            int mb = Convert.ToInt32(topList[0]["mb"]);
+                            topTxt = topList[0]["name"] + " " + (mb >= 1024 ? Math.Round(mb / 1024.0, 1) + "GB" : mb + "MB");
+                        }
+                        hud.SetVitals(cpu, ram, batt, chg, topTxt);
+                        var evt = new Dictionary<string, object>(snap);
+                        evt["type"] = "vitals";
+                        Out.Emit(evt);
+                    }
+                    catch { }
+                    for (int i = 0; i < 30 && _running; i++) Thread.Sleep(100);
+                }
+            }) { IsBackground = true };
+            _thread.Start();
+        }
+
+        public void Stop() { _running = false; }
     }
 
     class ConfirmCardForm : Form
@@ -617,7 +996,9 @@ namespace PcPilotHost
             TopMost = true;
             StartPosition = FormStartPosition.Manual;
             Size = new System.Drawing.Size(390, 148);
-            Location = new System.Drawing.Point(dockMonitor.Right - Width - 22, dockMonitor.Top + 82);
+            int cx = dockMonitor.Left + dockMonitor.Width / 2 - Width / 2;
+            int cy = dockMonitor.Top + 88;
+            Location = new System.Drawing.Point(Math.Max(dockMonitor.Left + 12, Math.Min(dockMonitor.Right - Width - 12, cx)), cy);
             BackColor = Color.FromArgb(15, 23, 42);
             ForeColor = Color.FromArgb(241, 245, 249);
             DoubleBuffered = true;
@@ -1347,6 +1728,7 @@ namespace PcPilotHost
         private static readonly List<Form> _annotations = new List<Form>();
         private static GhostCursorForm _activeGhost = null;
         private static readonly WarmOcrWorker _ocrWorker = new WarmOcrWorker();
+        private static readonly VitalsMonitor _vitals = new VitalsMonitor();
         private static readonly HashSet<string> _protectedProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
         {
             "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "enpass", "roboform"
@@ -1428,7 +1810,7 @@ namespace PcPilotHost
 
             Out.Emit(new Dictionary<string, object> {
                 { "type", "ready" },
-                { "version", "1.3.0" },
+                { "version", "1.4.0" },
                 { "mic", micOk }, { "spk", spkOk },
                 { "width", primary.Width },
                 { "height", primary.Height },
@@ -1438,9 +1820,11 @@ namespace PcPilotHost
             });
 
             _ocrWorker.Prewarm();
+            _vitals.Start(_hud, EnumTopWindows);
             new Thread(StdinLoop) { IsBackground = true }.Start();
             System.Windows.Forms.Application.Run(_hud);
 
+            _vitals.Stop();
             _ocrWorker.Stop();
             _mic.Stop();
             _spk.Stop();
@@ -1552,9 +1936,11 @@ namespace PcPilotHost
                         _hud.SetMuted(m);
                         return;
                     }
-                    case "quit": ClearAnnotations(); _ocrWorker.Stop(); _hud.BeginInvoke((Action)(() => _hud.Close())); return;
+                    case "quit": ClearAnnotations(); _vitals.Stop(); _ocrWorker.Stop(); _hud.BeginInvoke((Action)(() => _hud.Close())); return;
                     case "hud_cost": _hud.SetCost(GetStr(cmd, "text", "")); return;
                     case "confirm_action": Reply(id, ConfirmAction(GetStr(cmd, "title", "Confirm"), GetStr(cmd, "detail", ""), GetInt(cmd, "timeoutSecs", 15))); return;
+                    case "pc_vitals": Reply(id, _vitals.CollectSnapshot(EnumTopWindows())); return;
+                    case "kill_process": Reply(id, KillProcessSafe(GetStr(cmd, "name", ""))); return;
                     case "list_monitors": Reply(id, GetMonitorList()); return;
                     case "capture":
                     {
@@ -2527,19 +2913,40 @@ namespace PcPilotHost
 
         private static Dictionary<string, object> GetSystemInfo()
         {
-            var ps = SystemInformation.PowerStatus;
-            int batt = (int)Math.Round(ps.BatteryLifePercent * 100);
-            bool charging = ps.PowerLineStatus == PowerLineStatus.Online;
+            var snap = _vitals.CollectSnapshot(EnumTopWindows());
             Rectangle vb = GetVirtualBounds();
-            return new Dictionary<string, object> {
-                { "ok", true },
-                { "localTime", DateTime.Now.ToString("dddd, MMM d yyyy h:mm tt") },
-                { "batteryPercent", batt >= 0 && batt <= 100 ? (object)batt : "N/A" },
-                { "charging", charging },
-                { "screen", Win32.GetSystemMetrics(Win32.SM_CXSCREEN) + "x" + Win32.GetSystemMetrics(Win32.SM_CYSCREEN) },
-                { "virtualScreen", vb.Width + "x" + vb.Height },
-                { "monitorCount", Screen.AllScreens != null ? Screen.AllScreens.Length : 1 }
+            snap["screen"] = Win32.GetSystemMetrics(Win32.SM_CXSCREEN) + "x" + Win32.GetSystemMetrics(Win32.SM_CYSCREEN);
+            snap["virtualScreen"] = vb.Width + "x" + vb.Height;
+            snap["monitorCount"] = Screen.AllScreens != null ? Screen.AllScreens.Length : 1;
+            return snap;
+        }
+
+        private static Dictionary<string, object> KillProcessSafe(string name)
+        {
+            string clean = (name ?? "").Trim().Replace(".exe", "");
+            if (string.IsNullOrEmpty(clean))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Process name required." } };
+            var blocked = new HashSet<string>(StringComparer.OrdinalIgnoreCase) {
+                "system", "idle", "csrss", "lsass", "wininit", "winlogon", "services", "smss", "dwm", "explorer", "svchost", "pc_pilot_host", "node"
             };
+            if (blocked.Contains(clean))
+                return new Dictionary<string, object> { { "ok", false }, { "error", "Refused to kill critical system process: " + clean } };
+            int killed = 0;
+            long freedBytes = 0;
+            foreach (var p in Process.GetProcessesByName(clean))
+            {
+                try
+                {
+                    freedBytes += p.WorkingSet64;
+                    p.Kill();
+                    killed++;
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
+            }
+            return killed > 0
+                ? new Dictionary<string, object> { { "ok", true }, { "process", clean }, { "killed", killed }, { "freedMb", (int)Math.Round(freedBytes / (1024.0 * 1024.0)) } }
+                : new Dictionary<string, object> { { "ok", false }, { "error", "No running process named: " + clean } };
         }
 
         private static Dictionary<string, object> FocusWindow(string query)

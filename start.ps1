@@ -19,9 +19,9 @@ if (-not (Test-Path $exe)) {
 }
 
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "  PC Pilot v1.3  (Agent Mode + Warm OCR + Failover + Confirm)" -ForegroundColor White
+Write-Host "  PC Pilot v1.4  (Jarvis Dynamic Island + Live Vitals + Agent)" -ForegroundColor White
 Write-Host "=========================================================" -ForegroundColor Cyan
-Write-Host "  Speak naturally (or type a command here)!" -ForegroundColor Green
+Write-Host "  Drag the glass island anywhere (double-click to re-center)!" -ForegroundColor Green
 Write-Host "  F7 = Live Vision | F8 = Echo Guard | F9 = Mute | 2xEsc = Stop" -ForegroundColor DarkGray
 Write-Host "  quit = Exit" -ForegroundColor DarkGray
 Write-Host ""

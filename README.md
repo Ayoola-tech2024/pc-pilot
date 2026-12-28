@@ -12,17 +12,25 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 
 ## Why PC Pilot?
 
-| Feature | PC Pilot v1.3 | Cloud / Python Agents |
+| Feature | PC Pilot v1.4 | Cloud / Python Agents |
 | --- | --- | --- |
 | **Dependencies** | **0 npm packages, 0 Python/pip** (Node 22 + built-in `csc.exe`) | Heavy Python venv, Playwright, OpenCV |
-| **Native helper size** | **~89.5 KB host + 15.5 KB GUI setup** | Hundreds of MB |
+| **Native helper size** | **~99 KB host + 15.5 KB GUI setup** | Hundreds of MB |
+| **Jarvis Dynamic Island** | **Draggable frosted-glass Dynamic Island** (Acrylic blur, auto-expands on hover/speech/action, top-center dock never blocks `— □ ×`, double-click to re-center) | Static blocking box / none |
+| **Live PC Vitals** | **Automatic 3s native Win32 telemetry:** CPU %, RAM GB/%, Top 8 RAM hogs, battery + charging, clock, open windows + **proactive Jarvis alerts** + Confirm-gated `kill_process` | None |
 | **Agent autonomy** | **`run_task`** continuous `observe → think → act → verify` loop w/ live voice interrupt | 1-step chatbot |
 | **Click & drag accuracy** | **4-tier:** UIA (`~50 ms`) → **Warm Offline OCR (`~274 ms`, multi-word span, 0 API cost)** → Vision w/ failover → Tiny-icon Zoom + Taskbar guard + grounded `drag_target` | Single slow vision pass |
-| **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD w/ live `$` cost & clickable Mute/Stop, Guide arrows/boxes/circles | None / raw mouse jump |
 | **Safety & privacy** | Click-only HUD **Confirm/Cancel card**, password manager & password-field blackout, `WDA_EXCLUDEFROMCAPTURE`, user-only NTFS key ACL | Often cloud-proxied |
-| **Browser & audit** | Optional Chromium **CDP `<30 ms` tab switching** (`list_tabs`/`switch_tab`), local **JSONL session logs**, optional hard `$` cost cap | Blind clicks, no logs |
+| **Browser & audit** | Optional Chromium **CDP `<30 ms` tab switching** (`list_tabs`/`switch_tab`), local **JSONL session logs**, live `$` cost HUD + cap | Blind clicks, no logs |
 
-## What's New in v1.3.0
+## What's New in v1.4.0 (Jarvis Dynamic Island)
+
+- **Draggable Glassmorphism Dynamic Island** — docked **top-center** (completely clear of top-right `— □ ×` window buttons!), backed by Windows Acrylic blur-behind + specular glass sheen. Drag it anywhere across monitors and double-click to snap back. Smoothly expands on hover, speech, or actions to reveal live transcript + `#1 RAM hog` + 14-bar dual-color waveform.
+- **Automatic Real-Time Jarvis Vitals Monitor** — zero-lag Win32 sampler (`GetSystemTimes`, `GlobalMemoryStatusEx`, `PowerStatus`, grouped `Process` RAM) refreshes every 3s: shows live **CPU% · RAM% · Battery% · Clock** right inside the glass island.
+- **Proactive Jarvis Alerts** — speaks a concise heads-up automatically if battery drops `≤ 20%` / `≤ 10%` unplugged, RAM stays `≥ 88%` (naming the #1 RAM hog), or CPU pins `≥ 92%`.
+- **Full Jarvis Status Briefing & Safe `kill_process`** — ask *"Jarvis status report"* or *"what's eating my RAM?"* for exact CPU/RAM/top memory hogs/open apps/time/battery, and free RAM safely via click-only Confirm-gated `kill_process`.
+
+## Previous Highlights (v1.3.0)
 
 - **Autonomous Agent Mode (`run_task`)** — executes multi-step goals (puzzles, research, navigation, drafting) in a continuous `observe → think → act → verify` loop with diff-based stuck-loop detection and instant voice/`2×Esc` interruption.
 - **Warm Offline OCR-First Clicking (`~274 ms`, 0 API cost)** — persistent pre-warmed WinRT OCR worker with tight multi-word phrase bounding boxes (`"Ask anything"`, `"New Conversation"`) promoted to Tier 1.5 before Vision.

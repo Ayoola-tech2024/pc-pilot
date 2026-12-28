@@ -30,7 +30,7 @@ function loadConfig() {
 }
 
 const apiKey = loadConfig();
-const VERSION = "1.3.0";
+const VERSION = "1.4.0";
 const MODEL = process.env.PC_PILOT_MODEL || "gemini-4-live";
 const GROUNDER_MODELS = [
   process.env.PC_PILOT_GROUNDER || "gemini-3.1-flash-lite",
@@ -305,8 +305,17 @@ const TOOLS = [
   },
   {
     name: "system_info",
-    description: "Get local time, date, battery %, charging status, monitors/DPI, and current session cost.",
+    description: "Full Jarvis PC vitals & status report: exact local time/date, CPU %, RAM % and used/total GB, Top 8 RAM-consuming apps (with MB & process count), open windows list, battery % / charging / minutes left, monitors/DPI, and live session cost.",
     parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "kill_process",
+    description: "Force-close a heavy or frozen app by process name to free RAM (e.g. 'chrome', 'notepad', 'vlc'). Protected by a click-only HUD Confirm card and refuses critical Windows system processes.",
+    parameters: {
+      type: "OBJECT",
+      properties: { name: { type: "STRING", description: "Process name to terminate (without .exe)" } },
+      required: ["name"],
+    },
   },
   {
     name: "save_screenshot",
@@ -329,32 +338,35 @@ const TOOLS = [
   },
 ];
 
-const SYSTEM_INSTRUCTION = `You are PC Pilot v${VERSION}, an autonomous, fast, accurate Windows voice desktop agent.
+const SYSTEM_INSTRUCTION = `You are PC Pilot v${VERSION} ("Jarvis Mode"), an autonomous, fast, sharp Windows voice desktop agent with real-time PC vitals awareness.
 
 User preferences:
 - Preferred browser: ${process.env.PC_PILOT_BROWSER || "default (use whichever browser is open or system default)"}.
 - Search engine: ALWAYS use web_search(query) (Google) — NEVER Bing unless explicitly asked!
 
 Critical rules:
-1. BE AN AGENT, NOT A CHATBOT:
+1. FULL JARVIS AWARENESS:
+   - You automatically monitor real-time CPU %, RAM usage (GB & %), top RAM-consuming apps, open windows, battery %, charging status, and local time.
+   - Whenever asked for a status report, time, battery, RAM hogs, or open apps, call system_info() and deliver a crisp, confident Jarvis-style briefing (exact numbers, top 3 RAM consumers, battery & time).
+   - If the user asks to free RAM by killing a heavy app, use kill_process(name) (which pops a click-only HUD Confirm card) or window_control(action="close", query="...") for a graceful close.
+2. BE AN AGENT, NOT A CHATBOT:
    - For ANY multi-step goal ("solve this puzzle", "go to LinkedIn and check X", "find my latest PDF and open it", "change my wallpaper"), call run_task(goal="...") so the autonomous agent loop completes the whole job without stopping after 1 move!
-   - For quick 1-step commands ("open Settings", "scroll down", "switch to LinkedIn tab", "what's my battery"), call the direct tool immediately.
-2. NEVER press Alt+F4!
+   - For quick 1-step commands ("open Settings", "scroll down", "switch to LinkedIn tab", "what's eating my RAM"), call the direct tool immediately.
+3. NEVER press Alt+F4!
    - Close/minimize/maximize/focus a specific app: window_control(action="close"|"focus"|"minimize"|"maximize", query="...").
    - Close YOURSELF ("close yourself", "exit", "bye"): call quit_self().
-3. CLICKING & DRAGGING:
-   - Click elements with click_target(target="...", label="...") — always include exact visible text in 'label' so instant UIA / warm offline OCR hits it in <200ms!
-   - Switch browser tabs with switch_tab(query="...") (uses CDP if available, else OCR/vision!).
+4. CLICKING & DRAGGING:
+   - Click elements with click_target(target="...", label="...") — always include exact visible text in 'label' so instant UIA / warm offline OCR hits it in <280ms!
+   - Switch browser tabs with switch_tab(query="...") (CDP if active, else OCR/vision!).
    - Dragging items/tiles: ALWAYS use drag_target(from_target="...", to_target="...") — NEVER guess raw coordinates!
    - Dense UIs: som_screen() -> click_mark(id) for 0ms exact clicks.
    - Guide mode (show without moving mouse): point_at or annotate_screen.
-4. HONESTY:
+5. HONESTY & PRIVACY:
    - Check tool results! If verified=false or changed=false, NEVER claim "Done!" — acknowledge and try another strategy.
    - If blocked="protected_surface" (password manager or password field), tell the user you paused capture for privacy.
-5. SAFETY:
-   - High-risk actions (lock_pc, deleting files, sending messages/emails, payments) require explicit user approval.
-6. STYLE:
-   - Keep spoken replies crisp, natural, and concise (1 short sentence).`;
+6. SAFETY & STYLE:
+   - High-risk actions (lock_pc, kill_process, deleting files, sending messages/emails, payments) require explicit confirmation.
+   - Keep spoken replies crisp, natural, and concise (1–2 punchy sentences).`;
 
 const host = spawn(HOST_EXE, [], { stdio: ["pipe", "pipe", "inherit"] });
 
@@ -371,6 +383,10 @@ let audioEndAt = 0;
 let readyAt = 0;
 let activeTaskAbort = null;
 let screenInfo = { width: 1920, height: 1080, monitors: [] };
+let latestVitals = null;
+let vitalsSeeded = false;
+let highRamStreak = 0, highCpuStreak = 0;
+let lastRamAlertAt = 0, lastCpuAlertAt = 0, lastBattAlertLevel = 100;
 let lastSomMarks = new Map();
 let userBuf = "";
 let modelBuf = "";
@@ -1095,6 +1111,15 @@ async function executeTool(call, inAgent = false) {
   } else if (name === "system_info") {
     const [info, mons] = await Promise.all([callHost("system_info", {}), callHost("list_monitors", {})]);
     result = { ...info, monitors: mons.monitors || [], sessionCostUsd: Number(sessionCostUsd.toFixed(4)), logFile: logPath };
+  } else if (name === "kill_process") {
+    const procName = String(args.name || "").trim();
+    hud("Confirm", `Confirm closing ${procName}`);
+    const gate = await callHost("confirm_action", { title: "Free RAM / Kill Process", detail: `Force-close "${procName}" to free memory? Unsaved work in that app may be lost.`, timeoutSecs: 15 }, 20000);
+    if (!gate.ok || !gate.approved) {
+      result = { ok: false, error: `Cancelled killing ${procName} (${gate.reason || "denied"}).` };
+    } else {
+      result = await callHost("kill_process", { name: procName });
+    }
   } else if (name === "save_screenshot") {
     result = await callHost("save_screenshot", { monitor: mon });
   } else if (name === "set_timer") {
@@ -1167,7 +1192,7 @@ function connectGemini(isReconnect = false) {
       readyAt = Date.now();
       hud("Listening", "Speak anytime • F7 live • F8 echo • F9 mute");
       console.log(
-        `\x1b[36m● PC Pilot v${VERSION} online:\x1b[0m ${MODEL} (${VOICE}) | Agent Mode + Warm OCR + Failover + Confirm Gates`
+        `\x1b[36m● PC Pilot v${VERSION} online:\x1b[0m ${MODEL} (${VOICE}) | Dynamic Island + Jarvis Vitals + Agent Mode + Warm OCR`
       );
       if (logPath) console.log(`\x1b[90m  Session log: ${logPath}\x1b[0m`);
       await captureAndShare(0, 72);
@@ -1311,6 +1336,67 @@ hostRl.on("line", (line) => {
     if (now - readyAt < 600) return;
     if (echoGuard && now < audioEndAt + 250 && peak < 9500) return;
     sendWs({ realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: msg.data } } });
+  } else if (msg.type === "vitals") {
+    latestVitals = msg;
+    const now = Date.now();
+    const cpu = Number(msg.cpuPercent || 0);
+    const ram = Number(msg.ramPercent || 0);
+    const batt = typeof msg.batteryPercent === "number" ? msg.batteryPercent : -1;
+    const charging = Boolean(msg.charging);
+    const topApps = Array.isArray(msg.topRamApps) ? msg.topRamApps : [];
+    const topStr = topApps.slice(0, 3).map((a) => `${a.name} (${a.mb}MB)`).join(", ");
+
+    // Feed initial Jarvis system snapshot silently once ready
+    if (wsReady && !vitalsSeeded) {
+      vitalsSeeded = true;
+      logEvent("vitals_initial", { cpu, ram, ramUsedGb: msg.ramUsedGb, ramTotalGb: msg.ramTotalGb, batt, charging, topApps: topApps.slice(0, 5), openCount: msg.openWindowCount });
+      sendWs({
+        realtimeInput: {
+          text: `[Silent Jarvis vitals context — do NOT speak unless asked: Local time ${msg.localTime}, CPU ${cpu}%, RAM ${ram}% (${msg.ramUsedGb}/${msg.ramTotalGb} GB), Battery ${batt >= 0 ? batt + "%" + (charging ? " charging" : " unplugged") : "desktop"}, Top RAM apps: ${topStr}, Open windows: ${msg.openWindowCount}.]`,
+        },
+      });
+    }
+
+    // Proactive Jarvis Alerts (with smart cooldowns so never annoying!)
+    if (wsReady && !isActing && !isSpeaking && !isMuted && now - readyAt > 8000) {
+      // 1. Low battery alert (20% and urgent 10%)
+      if (batt > 0 && !charging) {
+        if (batt <= 10 && lastBattAlertLevel > 10) {
+          lastBattAlertLevel = 10;
+          console.log(`\x1b[31m🔋 Jarvis alert: Battery critical (${batt}%)\x1b[0m`);
+          logEvent("jarvis_alert", { kind: "battery_critical", batt });
+          sendWs({ realtimeInput: { text: `[Proactive Jarvis alert: Battery is critically low at ${batt}% and unplugged! Give a brief 1-sentence heads-up to plug in.]` } });
+        } else if (batt <= 20 && lastBattAlertLevel > 20) {
+          lastBattAlertLevel = 20;
+          console.log(`\x1b[33m🔋 Jarvis alert: Battery low (${batt}%)\x1b[0m`);
+          logEvent("jarvis_alert", { kind: "battery_low", batt });
+          sendWs({ realtimeInput: { text: `[Proactive Jarvis alert: Battery just dropped to ${batt}% unplugged. Give a short friendly heads-up.]` } });
+        }
+      } else if (charging && batt > 25) {
+        lastBattAlertLevel = 100;
+      }
+
+      // 2. Sustained High RAM (>= 88% for 9s, 5-min cooldown)
+      if (ram >= 88) highRamStreak++; else highRamStreak = 0;
+      if (highRamStreak >= 3 && now - lastRamAlertAt > 300000) {
+        lastRamAlertAt = now;
+        highRamStreak = 0;
+        const hog = topApps[0] ? `${topApps[0].name} using ${topApps[0].mb} MB` : "multiple apps";
+        console.log(`\x1b[33m🧠 Jarvis alert: High RAM ${ram}% (${hog})\x1b[0m`);
+        logEvent("jarvis_alert", { kind: "high_ram", ram, hog });
+        sendWs({ realtimeInput: { text: `[Proactive Jarvis alert: RAM usage is high at ${ram}% (${msg.ramUsedGb}/${msg.ramTotalGb} GB). Biggest consumer is ${hog}. Give a concise 1-sentence heads-up and offer to close unused apps.]` } });
+      }
+
+      // 3. Sustained High CPU (>= 92% for 15s, 5-min cooldown)
+      if (cpu >= 92) highCpuStreak++; else highCpuStreak = 0;
+      if (highCpuStreak >= 5 && now - lastCpuAlertAt > 300000) {
+        lastCpuAlertAt = now;
+        highCpuStreak = 0;
+        console.log(`\x1b[33m🔥 Jarvis alert: Sustained high CPU (${cpu}%)\x1b[0m`);
+        logEvent("jarvis_alert", { kind: "high_cpu", cpu });
+        sendWs({ realtimeInput: { text: `[Proactive Jarvis alert: CPU has been pinned at ${cpu}% for 15 seconds. Give a brief heads-up.]` } });
+      }
+    }
   } else if (msg.type === "reply") {
     const fn = pending.get(msg.id);
     if (fn) {

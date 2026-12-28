@@ -7,14 +7,18 @@ import { fileURLToPath } from "node:url";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOST_EXE = path.join(DIR, "pc_pilot_host.exe");
+const CFG_DIR = path.join(os.homedir(), ".config", "pc-pilot");
+const LOG_DIR = path.join(CFG_DIR, "logs");
 
 function loadConfig() {
-  const candidates = [path.join(os.homedir(), ".config", "pc-pilot", "env"), path.join(DIR, ".env")];
+  const candidates = [path.join(CFG_DIR, "env"), path.join(DIR, ".env")];
   for (const envFile of candidates) {
     if (!fs.existsSync(envFile)) continue;
     const lines = fs.readFileSync(envFile, "utf8").split(/\r?\n/);
     for (const line of lines) {
-      const m = line.match(/^\s*(GEMINI_API_KEY|PC_PILOT_MODEL|PC_PILOT_GROUNDER|PC_PILOT_VOICE|PC_PILOT_BROWSER|PC_PILOT_LIVE_VISION|PC_PILOT_GHOST_CURSOR|PC_PILOT_MONITOR|PC_PILOT_OCR_FALLBACK)\s*=\s*(.+?)\s*$/);
+      const m = line.match(
+        /^\s*(GEMINI_API_KEY|PC_PILOT_MODEL|PC_PILOT_GROUNDER|PC_PILOT_GROUNDER_FALLBACK|PC_PILOT_VOICE|PC_PILOT_BROWSER|PC_PILOT_LIVE_VISION|PC_PILOT_GHOST_CURSOR|PC_PILOT_MONITOR|PC_PILOT_OCR_FIRST|PC_PILOT_MAX_COST_USD|PC_PILOT_CDP_PORTS)\s*=\s*(.+?)\s*$/
+      );
       if (m && !process.env[m[1]]) {
         process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
       }
@@ -26,162 +30,193 @@ function loadConfig() {
 }
 
 const apiKey = loadConfig();
+const VERSION = "1.3.0";
 const MODEL = process.env.PC_PILOT_MODEL || "gemini-4-live";
-const GROUNDER_MODEL = process.env.PC_PILOT_GROUNDER || "gemini-3.1-flash-lite";
+const GROUNDER_MODELS = [
+  process.env.PC_PILOT_GROUNDER || "gemini-3.1-flash-lite",
+  process.env.PC_PILOT_GROUNDER_FALLBACK || "gemini-3.5-flash-lite",
+  "gemini-flash-latest",
+].filter((v, i, a) => v && a.indexOf(v) === i);
 const VOICE = process.env.PC_PILOT_VOICE || "Aoede";
 let liveVision = (process.env.PC_PILOT_LIVE_VISION || "true").toLowerCase() !== "false";
 const ghostCursor = (process.env.PC_PILOT_GHOST_CURSOR || "true").toLowerCase() !== "false";
 const defaultMonitor = process.env.PC_PILOT_MONITOR || "active";
-const ocrFallback = (process.env.PC_PILOT_OCR_FALLBACK || "true").toLowerCase() !== "false";
+const ocrFirst = (process.env.PC_PILOT_OCR_FIRST || "true").toLowerCase() !== "false";
+const maxCostUsd = Number(process.env.PC_PILOT_MAX_COST_USD || 0); // 0 = unlimited
+const cdpPorts = (process.env.PC_PILOT_CDP_PORTS || "9222,9223,9229")
+  .split(",")
+  .map((s) => Number(s.trim()))
+  .filter((n) => n > 0 && n < 65536);
 
+// Local JSONL Session Audit Log (never logs API keys!)
+let logStream = null;
+let logPath = "";
+try {
+  fs.mkdirSync(LOG_DIR, { recursive: true });
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+  logPath = path.join(LOG_DIR, `session-${stamp}.jsonl`);
+  logStream = fs.createWriteStream(logPath, { flags: "a" });
+} catch {}
+
+function logEvent(type, payload = {}) {
+  if (!logStream) return;
+  try {
+    logStream.write(JSON.stringify({ ts: new Date().toISOString(), type, ...payload }) + "\n");
+  } catch {}
+}
+
+// Session cost tracker (approximate live USD based on Gemini token rates)
+let sessionCostUsd = 0;
+let totalInputTokens = 0;
+let totalOutputTokens = 0;
+function addUsage(usage, isLive = false) {
+  if (!usage) return;
+  const inTok = Number(usage.promptTokenCount || usage.inputTokens || 0);
+  const outTok = Number(usage.candidatesTokenCount || usage.responseTokenCount || usage.outputTokens || 0);
+  totalInputTokens += inTok;
+  totalOutputTokens += outTok;
+  const inRate = isLive ? 0.5 / 1e6 : 0.1 / 1e6;
+  const outRate = isLive ? 2.0 / 1e6 : 0.4 / 1e6;
+  sessionCostUsd += inTok * inRate + outTok * outRate;
+  const badge = `$${sessionCostUsd.toFixed(3)}`;
+  sendHost({ op: "hud_cost", text: badge });
+}
+
+function checkCostCap() {
+  if (maxCostUsd > 0 && sessionCostUsd >= maxCostUsd) {
+    return `Session cost cap ($${maxCostUsd.toFixed(2)}) reached (current: $${sessionCostUsd.toFixed(3)}).`;
+  }
+  return null;
+}
+
+// Lean, non-overlapping 23-tool surface so gemini-4-live picks faster & cleaner
 const TOOLS = [
   {
-    name: "see_screen",
-    description: "Capture a fresh screenshot of the active or specified Windows monitor, plus active window and open windows list.",
+    name: "run_task",
+    description: "AUTONOMOUS AGENT MODE! Use this for ANY multi-step goal (solving a puzzle, researching & taking notes, navigating menus/settings, finding & opening a file, filling a form, multi-move workflows). Runs a continuous observe->think->act->verify loop up to maxSteps without stopping to ask after every step! The user can still say 'stop' or press 2xEsc anytime.",
     parameters: {
       type: "OBJECT",
       properties: {
-        monitor: { type: "STRING", description: "Optional: 'active' (default), 'primary', 'all', or monitor index like '0', '1'." },
+        goal: { type: "STRING", description: "Complete end goal to accomplish autonomously." },
+        maxSteps: { type: "NUMBER", description: "Max autonomous steps (default 8, max 15)." },
       },
+      required: ["goal"],
     },
   },
   {
-    name: "list_monitors",
-    description: "List all connected monitors with bounds, resolution, DPI, and scale factor (mixed-DPI multi-monitor support).",
-    parameters: { type: "OBJECT", properties: {} },
+    name: "see_screen",
+    description: "Capture a fresh screenshot of the active/specified monitor, active window, and open windows list.",
+    parameters: {
+      type: "OBJECT",
+      properties: { monitor: { type: "STRING", description: "'active' (default), 'primary', 'all', or index '0','1'." } },
+    },
   },
   {
-    name: "som_screen",
-    description: "Capture a Set-of-Marks (SoM) screenshot with numbered pill badges on every interactive UI control. Follow up with click_mark(id) for instant 0px clicking with zero vision-grounder latency!",
+    name: "click_target",
+    description: "PRIMARY PRECISION CLICK (4-tier: UIA ~50ms -> Warm Offline OCR ~150ms -> Vision w/ auto-failover -> tiny-icon Zoom Crop) with taskbar guard & honest post-click verification! ALWAYS provide 'label' when exact visible text exists.",
     parameters: {
       type: "OBJECT",
       properties: {
-        monitor: { type: "STRING", description: "Optional: 'active' (default), 'primary', or monitor index." },
-        flash: { type: "BOOLEAN", description: "If true, briefly flashes the numbered tags on-screen so the user can see them." },
+        target: { type: "STRING", description: "Clear visual description of the element (color, icon, text, area)." },
+        label: { type: "STRING", description: "Exact visible text label on the element (triggers instant UIA/OCR 0px match!)." },
+        button: { type: "STRING", description: "left (default), right, or middle." },
+        clicks: { type: "NUMBER", description: "1 (default) or 2 for double-click." },
+        monitor: { type: "STRING" },
+      },
+      required: ["target"],
+    },
+  },
+  {
+    name: "drag_target",
+    description: "PRECISION GROUNDED DRAG! Never guess raw drag coordinates — describe both the start item and destination item visually (e.g. from_target='the tile labeled 4 on the left', to_target='the matching tile labeled 4 to its right'). Grounds BOTH points in one fast call and verifies whether the screen actually changed!",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        from_target: { type: "STRING", description: "Visual description of the starting item/position." },
+        to_target: { type: "STRING", description: "Visual description of the destination item/position." },
+        monitor: { type: "STRING" },
+      },
+      required: ["from_target", "to_target"],
+    },
+  },
+  {
+    name: "som_screen",
+    description: "Stamp numbered Set-of-Marks badges on all clickable UIA controls on screen, then call click_mark(id) for instant 0ms exact clicks.",
+    parameters: {
+      type: "OBJECT",
+      properties: {
+        flash: { type: "BOOLEAN" },
+        monitor: { type: "STRING" },
       },
     },
   },
   {
     name: "click_mark",
-    description: "Click a numbered UI control returned by the most recent som_screen call (instant 0px exact UIA bounds + post-click auto-verify).",
+    description: "Click a numbered control from the most recent som_screen call (0ms exact UIA hit + verify).",
     parameters: {
       type: "OBJECT",
       properties: {
-        id: { type: "NUMBER", description: "Mark number from som_screen." },
-        button: { type: "STRING", description: "left, right, or middle (default left)" },
-        clicks: { type: "NUMBER", description: "1 for single click, 2 for double click" },
+        id: { type: "NUMBER" },
+        button: { type: "STRING" },
+        clicks: { type: "NUMBER" },
       },
       required: ["id"],
     },
   },
   {
-    name: "click_target",
-    description: "PRIMARY PRECISION CLICK TOOL (4-tier: Windows UI Automation -> gemini-3.1-flash-lite vision -> high-res zoom crop -> offline Windows OCR fallback) with post-click auto-verify! ALWAYS use this instead of raw click(x,y). Fill 'label' when exact visible text exists.",
-    parameters: {
-      type: "OBJECT",
-      properties: {
-        target: { type: "STRING", description: "Clear visual description of the element (color, icon, text, area)." },
-        label: { type: "STRING", description: "Optional exact visible text label on the control for instant 0px UIA/OCR match." },
-        button: { type: "STRING", description: "left, right, or middle (default left)" },
-        clicks: { type: "NUMBER", description: "1 for single click, 2 for double click" },
-        monitor: { type: "STRING", description: "Optional: 'active' (default), 'primary', or monitor index." },
-      },
-      required: ["target"],
-    },
-  },
-  {
     name: "point_at",
-    description: "Glide the AI ghost cursor along a smooth Bezier arc to a described UI element and flash a highlight box WITHOUT moving the user's real mouse or clicking.",
+    description: "Glide the AI ghost cursor along a Bezier arc to an element WITHOUT moving the user's real mouse or clicking.",
     parameters: {
       type: "OBJECT",
-      properties: {
-        target: { type: "STRING" },
-        label: { type: "STRING" },
-        monitor: { type: "STRING" },
-      },
+      properties: { target: { type: "STRING" }, label: { type: "STRING" }, monitor: { type: "STRING" } },
       required: ["target"],
     },
   },
   {
     name: "annotate_screen",
-    description: "Draw a persistent Guide annotation (numbered badge + box, circle, or arrow + callout label) on a UI element to visually guide the user WITHOUT moving the mouse or clicking. Set clear=true to dismiss all annotations.",
+    description: "Draw a Guide callout (box, circle, or arrow + label/number) on screen without moving the mouse. Set clear=true to clear all annotations.",
     parameters: {
       type: "OBJECT",
       properties: {
-        target: { type: "STRING", description: "Element to annotate." },
-        label: { type: "STRING", description: "Short callout text shown next to the badge." },
-        number: { type: "NUMBER", description: "Optional step number badge (1, 2, 3...)." },
-        shape: { type: "STRING", description: "Guide shape: 'box' (default), 'circle', or 'arrow'." },
-        color: { type: "STRING", description: "cyan, purple, amber, green, or red." },
-        ttlMs: { type: "NUMBER", description: "Duration in ms (default 4500, max 30000)." },
-        clear: { type: "BOOLEAN", description: "If true, clears all active screen annotations immediately." },
+        target: { type: "STRING" },
+        label: { type: "STRING" },
+        number: { type: "NUMBER" },
+        shape: { type: "STRING", description: "box, circle, or arrow" },
+        color: { type: "STRING", description: "cyan, purple, amber, green, or red" },
+        ttlMs: { type: "NUMBER" },
+        clear: { type: "BOOLEAN" },
         monitor: { type: "STRING" },
       },
     },
   },
   {
-    name: "uia_action",
-    description: "Interact with a native Windows UI control WITHOUT moving or stealing the user's cursor! mode='invoke' uses Invoke/Toggle/SelectionItem/ExpandCollapsePattern; mode='set_value' uses ValuePattern.SetValue.",
-    parameters: {
-      type: "OBJECT",
-      properties: {
-        query: { type: "STRING", description: "Exact or partial control name on the active window." },
-        mode: { type: "STRING", description: "'invoke' (default) or 'set_value'." },
-        value: { type: "STRING", description: "Text value when mode='set_value'." },
-      },
-      required: ["query"],
-    },
-  },
-  {
     name: "read_screen_text",
-    description: "Run offline Windows OCR (zero network/API tokens!) on the active or specified monitor to read visible text or locate exact coordinates of text inside images, canvases, or remote windows.",
+    description: "Warm offline Windows OCR (0 API cost!) — reads all visible text on screen or locates exact coordinates of a word/phrase.",
     parameters: {
       type: "OBJECT",
-      properties: {
-        monitor: { type: "STRING", description: "Optional: 'active' (default), 'primary', or monitor index." },
-        query: { type: "STRING", description: "Optional text to find exact screen coordinates for." },
-      },
-    },
-  },
-  {
-    name: "batch_actions",
-    description: "Execute multiple fast desktop steps in ONE turn (suppressing intermediate screenshots for speed & token savings, capturing one fresh frame at the end). Supported step actions: focus_window, open_app, click_target, click_mark, type_text, paste_text, press_key, scroll, wait, system_control, close_window, minimize_window, maximize_window.",
-    parameters: {
-      type: "OBJECT",
-      properties: {
-        steps: {
-          type: "ARRAY",
-          description: "Ordered list of steps to execute.",
-          items: {
-            type: "OBJECT",
-            properties: {
-              action: { type: "STRING", description: "Tool name to execute." },
-              args: { type: "OBJECT", description: "Arguments for that tool." },
-              waitMs: { type: "NUMBER", description: "Optional pause after this step (max 3000ms)." },
-            },
-            required: ["action"],
-          },
-        },
-        stopOnError: { type: "BOOLEAN", description: "Stop the batch if any step fails (default true)." },
-      },
-      required: ["steps"],
-    },
-  },
-  {
-    name: "think_and_plan",
-    description: "For tricky or multi-step tasks, call this FIRST. Captures a fresh screenshot + window list + visible UI controls and returns a grounded step-by-step plan.",
-    parameters: {
-      type: "OBJECT",
-      properties: { goal: { type: "STRING" } },
-      required: ["goal"],
+      properties: { query: { type: "STRING" }, monitor: { type: "STRING" } },
     },
   },
   {
     name: "web_search",
-    description: "Search Google directly in the user's preferred browser (never Bing unless asked!). Waits for the page to load and sends a fresh screenshot.",
+    description: "Search Google directly in the user's preferred browser (never Bing unless asked!). Waits for results and sends a fresh screenshot.",
     parameters: {
       type: "OBJECT",
-      properties: { query: { type: "STRING", description: "Search query for Google" } },
+      properties: { query: { type: "STRING" } },
+      required: ["query"],
+    },
+  },
+  {
+    name: "list_tabs",
+    description: "List all open browser tabs instantly via DevTools CDP (if Chromium remote debugging is active).",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "switch_tab",
+    description: "Switch directly to a browser tab by partial title or URL (instant <30ms via CDP if active, otherwise falls back to clicking the tab via OCR/vision!).",
+    parameters: {
+      type: "OBJECT",
+      properties: { query: { type: "STRING", description: "Tab title or site name (e.g. 'LinkedIn', 'GitHub', 'WhatsApp', 'Renance')." } },
       required: ["query"],
     },
   },
@@ -204,123 +239,29 @@ const TOOLS = [
     },
   },
   {
-    name: "list_windows",
-    description: "List all currently open visible windows with their exact titles and process names.",
-    parameters: { type: "OBJECT", properties: {} },
-  },
-  {
-    name: "focus_window",
-    description: "Bring an already-open window to the front (restoring if minimized) by partial title or process name.",
-    parameters: {
-      type: "OBJECT",
-      properties: { query: { type: "STRING" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "close_window",
-    description: "Surgically close ONE specific app/window by title or process name (sends WM_CLOSE only to that exact window — NEVER affects other apps!). Use this instead of Alt+F4. If asked to close PC Pilot itself, use quit_self instead.",
-    parameters: {
-      type: "OBJECT",
-      properties: { query: { type: "STRING", description: "Specific window title or process name to close (e.g. 'notepad', 'vlc', 'Settings', 'Everything')" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "minimize_window",
-    description: "Minimize ONE specific window by title or process name.",
-    parameters: {
-      type: "OBJECT",
-      properties: { query: { type: "STRING" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "maximize_window",
-    description: "Maximize ONE specific window by title or process name.",
-    parameters: {
-      type: "OBJECT",
-      properties: { query: { type: "STRING" } },
-      required: ["query"],
-    },
-  },
-  {
-    name: "quit_self",
-    description: "Cleanly close and shut down PC Pilot itself (ALWAYS use this when the user says 'close yourself', 'exit', 'shut down PC Pilot', or 'goodbye'). NEVER press Alt+F4 to close yourself!",
-    parameters: { type: "OBJECT", properties: {} },
-  },
-  {
-    name: "type_text",
-    description: "Type short Unicode text into the currently focused field. For long paragraphs, prefer paste_text.",
+    name: "window_control",
+    description: "Surgical window management! action='list' lists open windows; 'focus' brings one to front; 'close' sends WM_CLOSE to ONLY that exact window (NEVER affects other apps!); 'minimize' or 'maximize' targets that window. To close PC Pilot itself, use quit_self instead.",
     parameters: {
       type: "OBJECT",
       properties: {
-        text: { type: "STRING" },
-        pressEnter: { type: "BOOLEAN" },
+        action: { type: "STRING", description: "list, focus, close, minimize, or maximize" },
+        query: { type: "STRING", description: "Partial window title or process name (required unless action='list')." },
       },
-      required: ["text"],
-    },
-  },
-  {
-    name: "paste_text",
-    description: "Instantly paste text (great for multi-sentence/long text) into the currently focused field using the clipboard.",
-    parameters: {
-      type: "OBJECT",
-      properties: {
-        text: { type: "STRING" },
-        pressEnter: { type: "BOOLEAN" },
-      },
-      required: ["text"],
-    },
-  },
-  {
-    name: "get_clipboard",
-    description: "Read the current text stored in the Windows clipboard (great for summarizing copied text!).",
-    parameters: { type: "OBJECT", properties: {} },
-  },
-  {
-    name: "set_clipboard",
-    description: "Copy text into the Windows clipboard without pasting it.",
-    parameters: {
-      type: "OBJECT",
-      properties: { text: { type: "STRING" } },
-      required: ["text"],
-    },
-  },
-  {
-    name: "system_control",
-    description: "Instant OS media/system controls: 'volume_up', 'volume_down', 'mute_audio', 'play_pause', 'next_track', 'prev_track', 'show_desktop', or 'lock_pc' (ask confirmation before lock_pc!).",
-    parameters: {
-      type: "OBJECT",
-      properties: { action: { type: "STRING" } },
       required: ["action"],
     },
   },
   {
-    name: "save_screenshot",
-    description: "Save a full-resolution PNG screenshot to Pictures\\PC Pilot.",
-    parameters: { type: "OBJECT", properties: {} },
-  },
-  {
-    name: "system_info",
-    description: "Get local time, date, battery percentage, charging status, and screen resolution.",
-    parameters: { type: "OBJECT", properties: {} },
-  },
-  {
-    name: "set_timer",
-    description: "Set a spoken countdown timer (in seconds). PC Pilot will speak a reminder aloud when it finishes.",
+    name: "type_text",
+    description: "Enter text into the currently focused field (automatically uses fast clipboard paste for long text > 60 chars). Set pressEnter=true to press Enter afterwards.",
     parameters: {
       type: "OBJECT",
-      properties: {
-        seconds: { type: "NUMBER" },
-        label: { type: "STRING" },
-      },
-      required: ["seconds"],
+      properties: { text: { type: "STRING" }, pressEnter: { type: "BOOLEAN" } },
+      required: ["text"],
     },
   },
   {
     name: "press_key",
-    description: "Press a standard key or shortcut combo like 'Enter', 'Tab', 'Escape', 'Backspace', 'Ctrl+L', 'Ctrl+S', 'Ctrl+T', 'Ctrl+W', 'Ctrl+A', 'Alt+Tab', 'Win+D', 'Win+E'. NEVER use Alt+F4 to close apps (use close_window) and NEVER pass '2xEsc'.",
+    description: "Press a key or shortcut combo ('Enter', 'Tab', 'Escape', 'Backspace', 'Ctrl+L', 'Ctrl+S', 'Ctrl+T', 'Ctrl+W', 'Ctrl+A', 'Alt+Tab', 'Win+D', 'Win+E'). NEVER use Alt+F4 (use window_control close) and NEVER pass '2xEsc'.",
     parameters: {
       type: "OBJECT",
       properties: { keys: { type: "STRING" } },
@@ -329,84 +270,91 @@ const TOOLS = [
   },
   {
     name: "scroll",
-    description: "Scroll up or down at (x, y) normalized 0..1000 coordinates (defaults to center 500,500).",
+    description: "Scroll up or down (clamped safely to 1..15 wheel notches, default 5).",
     parameters: {
       type: "OBJECT",
       properties: {
+        direction: { type: "STRING", description: "up or down" },
+        amount: { type: "NUMBER", description: "Wheel notches 1..15 (default 5)" },
         x: { type: "NUMBER" },
         y: { type: "NUMBER" },
-        direction: { type: "STRING" },
-        amount: { type: "NUMBER" },
       },
       required: ["direction"],
     },
   },
   {
-    name: "drag",
-    description: "Click and drag from (x1, y1) to (x2, y2) normalized 0..1000.",
+    name: "clipboard",
+    description: "Read ('get') or write ('set') text on the Windows clipboard.",
     parameters: {
       type: "OBJECT",
       properties: {
-        x1: { type: "NUMBER" },
-        y1: { type: "NUMBER" },
-        x2: { type: "NUMBER" },
-        y2: { type: "NUMBER" },
+        action: { type: "STRING", description: "get or set" },
+        text: { type: "STRING", description: "Text to copy when action='set'" },
       },
-      required: ["x1", "y1", "x2", "y2"],
+      required: ["action"],
     },
   },
   {
-    name: "click",
-    description: "FALLBACK ONLY: raw click at normalized 0..1000 coordinates. Prefer click_target instead.",
+    name: "system_control",
+    description: "OS controls: 'volume_up', 'volume_down', 'mute_audio', 'play_pause', 'next_track', 'prev_track', 'show_desktop', or 'lock_pc' (requires click-only HUD Confirm card!).",
     parameters: {
       type: "OBJECT",
-      properties: {
-        x: { type: "NUMBER" },
-        y: { type: "NUMBER" },
-        button: { type: "STRING" },
-        clicks: { type: "NUMBER" },
-      },
-      required: ["x", "y"],
+      properties: { action: { type: "STRING" } },
+      required: ["action"],
     },
   },
   {
-    name: "wait",
-    description: "Wait briefly (max 5000ms) for an app or page to finish loading.",
+    name: "system_info",
+    description: "Get local time, date, battery %, charging status, monitors/DPI, and current session cost.",
+    parameters: { type: "OBJECT", properties: {} },
+  },
+  {
+    name: "save_screenshot",
+    description: "Save a full-resolution PNG screenshot to Pictures\\PC Pilot.",
+    parameters: { type: "OBJECT", properties: { monitor: { type: "STRING" } } },
+  },
+  {
+    name: "set_timer",
+    description: "Set a spoken countdown timer (in seconds).",
     parameters: {
       type: "OBJECT",
-      properties: { ms: { type: "NUMBER" } },
-      required: ["ms"],
+      properties: { seconds: { type: "NUMBER" }, label: { type: "STRING" } },
+      required: ["seconds"],
     },
+  },
+  {
+    name: "quit_self",
+    description: "Cleanly say goodbye and shut down PC Pilot itself. ALWAYS use this when asked to close yourself / exit.",
+    parameters: { type: "OBJECT", properties: {} },
   },
 ];
 
-const SYSTEM_INSTRUCTION = `You are PC Pilot v1.2, a sharp, fast, accurate, real-time voice desktop assistant running natively on Windows 10/11.
+const SYSTEM_INSTRUCTION = `You are PC Pilot v${VERSION}, an autonomous, fast, accurate Windows voice desktop agent.
 
 User preferences:
 - Preferred browser: ${process.env.PC_PILOT_BROWSER || "default (use whichever browser is open or system default)"}.
-- Search engine: ALWAYS use web_search(query) (Google) — NEVER open Bing unless explicitly asked!
+- Search engine: ALWAYS use web_search(query) (Google) — NEVER Bing unless explicitly asked!
 
 Critical rules:
-1. ACT IMMEDIATELY when asked to do something — never merely talk about doing it.
-2. NEVER press Alt+F4 to close an app or yourself!
-   - To close a specific app/window: call close_window(query) (sends WM_CLOSE only to that exact window).
-   - To minimize/maximize a specific window: call minimize_window(query) or maximize_window(query).
-   - If the user asks you to close/exit/shut down YOURSELF ("close yourself", "exit PC Pilot", "bye"): call quit_self().
-   - If close_window says multiple windows matched, ask the user which exact one to close (or check list_windows).
-3. For complex or multi-step tasks, call think_and_plan(goal) FIRST.
-4. For fast multi-step sequences (e.g., focus app -> Ctrl+L -> type -> Enter), use batch_actions(steps=[...]) to execute in one shot!
-5. To click ANY UI element:
-   - Use uia_action(query="...", mode="invoke"|"set_value") when a simple native button/toggle/input exists and you don't want to move the user's cursor!
-   - Use click_target(target="...", label="...") (4-tier: UIA -> Vision -> Zoom Crop -> Offline OCR, with post-click auto-verify!).
-   - In dense UIs with many buttons/menus, call som_screen() then click_mark(id) for instant 0px exact clicking.
-   - If post-click verify reports changed=false and windowChanged=false, double-check the screen or try a different locator instead of claiming success!
-6. When the user asks "show me where X is" or wants step-by-step guidance without clicking, use point_at or annotate_screen (numbered Guide callouts with shape='box'|'circle'|'arrow').
-7. To read text inside images, canvases, PDFs, or remote windows without wasting tokens, use read_screen_text (offline Windows OCR).
-8. Live screen awareness is active (smart change-detection sends new frames automatically whenever pages finish loading or windows switch). Always inspect the latest screenshot — if unsure whether a page finished loading, wait(1000) or call see_screen().
-9. ONLY claim success if ok=true and the screen confirms it. Never hallucinate results!
-10. Never repeat the exact same failing action more than twice — change strategy instead.
-11. Keep spoken replies crisp, warm, and concise (1 short sentence per confirmation).
-12. Ask spoken confirmation BEFORE destructive/irreversible actions (deleting files, sending messages/emails, locking PC, payments, passwords).`;
+1. BE AN AGENT, NOT A CHATBOT:
+   - For ANY multi-step goal ("solve this puzzle", "go to LinkedIn and check X", "find my latest PDF and open it", "change my wallpaper"), call run_task(goal="...") so the autonomous agent loop completes the whole job without stopping after 1 move!
+   - For quick 1-step commands ("open Settings", "scroll down", "switch to LinkedIn tab", "what's my battery"), call the direct tool immediately.
+2. NEVER press Alt+F4!
+   - Close/minimize/maximize/focus a specific app: window_control(action="close"|"focus"|"minimize"|"maximize", query="...").
+   - Close YOURSELF ("close yourself", "exit", "bye"): call quit_self().
+3. CLICKING & DRAGGING:
+   - Click elements with click_target(target="...", label="...") — always include exact visible text in 'label' so instant UIA / warm offline OCR hits it in <200ms!
+   - Switch browser tabs with switch_tab(query="...") (uses CDP if available, else OCR/vision!).
+   - Dragging items/tiles: ALWAYS use drag_target(from_target="...", to_target="...") — NEVER guess raw coordinates!
+   - Dense UIs: som_screen() -> click_mark(id) for 0ms exact clicks.
+   - Guide mode (show without moving mouse): point_at or annotate_screen.
+4. HONESTY:
+   - Check tool results! If verified=false or changed=false, NEVER claim "Done!" — acknowledge and try another strategy.
+   - If blocked="protected_surface" (password manager or password field), tell the user you paused capture for privacy.
+5. SAFETY:
+   - High-risk actions (lock_pc, deleting files, sending messages/emails, payments) require explicit user approval.
+6. STYLE:
+   - Keep spoken replies crisp, natural, and concise (1 short sentence).`;
 
 const host = spawn(HOST_EXE, [], { stdio: ["pipe", "pipe", "inherit"] });
 
@@ -420,9 +368,10 @@ let isSpeaking = false;
 let isActing = false;
 let echoGuard = true;
 let audioEndAt = 0;
+let readyAt = 0;
+let activeTaskAbort = null;
 let screenInfo = { width: 1920, height: 1080, monitors: [] };
 let lastSomMarks = new Map();
-let suppressCapture = false;
 let userBuf = "";
 let modelBuf = "";
 let lastPrintedModel = "";
@@ -471,16 +420,13 @@ function sendScreenFrame(jpegBase64) {
   sendWs({ realtimeInput: { video: { mimeType: "image/jpeg", data: jpegBase64 } } });
 }
 
-async function captureAndShare(delayMs = 0, quality = 74, monitor = defaultMonitor, diffRef = "") {
-  if (suppressCapture && !diffRef) return { ok: true, skipped: true };
+async function captureAndShare(delayMs = 0, quality = 74, monitor = defaultMonitor, diffRef = "", share = true) {
   if (delayMs > 0) await new Promise((r) => setTimeout(r, delayMs));
   const cap = await callHost("capture", { maxWidth: 1280, quality, monitor, diffRef });
-  if (cap.ok && cap.data && !suppressCapture) sendScreenFrame(cap.data);
+  if (cap.ok && cap.data && share) sendScreenFrame(cap.data);
   return cap;
 }
 
-// Smart change-detected Live Vision loop:
-// Sends a frame ONLY when the screen meaningfully changes (0 tokens wasted while idle!)
 function startVisionWatchdog() {
   if (visionTimer) clearInterval(visionTimer);
   visionTimer = setInterval(async () => {
@@ -504,166 +450,237 @@ function printModelLine(text, suffix = "") {
   lastPrintedModel = clean;
   lastPrintedModelAt = now;
   console.log(`\x1b[35mPC Pilot:\x1b[0m ${clean}${suffix}`);
+  logEvent("model_speech", { text: clean, interrupted: Boolean(suffix) });
 }
 
-async function groundWithVision(jpegBase64, description) {
-  const t0 = Date.now();
-  const body = {
-    contents: [
+// Fast JSON REST call with automatic model failover on 503/high-demand or timeout!
+async function callGeminiJson(parts, schema, { thinkingBudget = 0, timeoutMs = 4500, temperature = 0 } = {}) {
+  const capErr = checkCostCap();
+  if (capErr) return { ok: false, error: capErr, ms: 0 };
+
+  let lastErr = "All grounder models failed";
+  const tStart = Date.now();
+  for (const model of GROUNDER_MODELS) {
+    const t0 = Date.now();
+    const genCfg = {
+      temperature,
+      responseMimeType: "application/json",
+      ...(schema ? { responseSchema: schema } : {}),
+    };
+    // Only gemini-3.1-flash-lite supports thinkingConfig with budget=0 cleanly; skip on 3.5-flash-lite if budget=0
+    if (model.includes("3.1-flash-lite") || thinkingBudget > 0) {
+      genCfg.thinkingConfig = { thinkingBudget };
+    }
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          signal: AbortSignal.timeout(timeoutMs),
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [{ role: "user", parts }], generationConfig: genCfg }),
+        }
+      );
+      const j = await res.json();
+      const dt = Date.now() - t0;
+      if (!res.ok || j.error) {
+        lastErr = `${model}: ${j.error?.message || `HTTP ${res.status}`}`;
+        logEvent("grounder_failover", { model, ms: dt, error: lastErr });
+        continue;
+      }
+      addUsage(j.usageMetadata, false);
+      const raw = j.candidates?.[0]?.content?.parts?.map((p) => p.text).filter(Boolean).join("");
+      if (!raw) {
+        lastErr = `${model}: empty response`;
+        continue;
+      }
+      return { ok: true, data: JSON.parse(raw), model, ms: Date.now() - tStart };
+    } catch (e) {
+      lastErr = `${model}: ${e.message}`;
+      logEvent("grounder_failover", { model, ms: Date.now() - t0, error: e.message });
+    }
+  }
+  return { ok: false, error: lastErr, ms: Date.now() - tStart };
+}
+
+async function groundBox(jpegBase64, description, { allowTaskbar = false } = {}) {
+  const hint = allowTaskbar
+    ? ""
+    : " IMPORTANT: Do NOT pick icons on the bottom Windows taskbar unless the user explicitly asked for the taskbar or Start menu.";
+  const r = await callGeminiJson(
+    [
+      { inlineData: { mimeType: "image/jpeg", data: jpegBase64 } },
       {
-        role: "user",
-        parts: [
-          { inlineData: { mimeType: "image/jpeg", data: jpegBase64 } },
-          {
-            text:
-              `Locate the exact UI element: "${description}".\n` +
-              `Return ONLY JSON with {"found": true, "box_2d": [ymin, xmin, ymax, xmax]} normalized 0 to 1000.\n` +
-              `If NOT visible, return {"found": false}.`,
-          },
-        ],
+        text:
+          `Locate the exact UI element: "${description}".${hint}\n` +
+          `Return ONLY JSON: {"found": true, "box_2d": [ymin, xmin, ymax, xmax]} normalized 0..1000. If not visible, return {"found": false}.`,
       },
     ],
-    generationConfig: {
-      temperature: 0,
-      thinkingConfig: { thinkingBudget: 0 },
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: "OBJECT",
-        properties: {
-          found: { type: "BOOLEAN" },
-          box_2d: { type: "ARRAY", items: { type: "NUMBER" } },
-        },
-        required: ["found"],
+    {
+      type: "OBJECT",
+      properties: {
+        found: { type: "BOOLEAN" },
+        box_2d: { type: "ARRAY", items: { type: "NUMBER" } },
       },
+      required: ["found"],
     },
-  };
-
-  try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GROUNDER_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        signal: AbortSignal.timeout(9000),
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      }
-    );
-    const j = await res.json();
-    const dt = Date.now() - t0;
-    const raw = j.candidates?.[0]?.content?.parts?.[0]?.text;
-    if (!raw) return { ok: false, error: j.error?.message || "No grounder response", ms: dt };
-    const parsed = JSON.parse(raw);
-    if (!parsed.found) return { ok: false, error: `Not visible: ${description}`, ms: dt };
-    const box = parsed.box_2d || parsed.box;
-    if (!Array.isArray(box) || box.length !== 4) return { ok: false, error: "Invalid box_2d", ms: dt };
-    const [ymin, xmin, ymax, xmax] = box.map(Number);
-    if ([ymin, xmin, ymax, xmax].some((n) => Number.isNaN(n))) return { ok: false, error: "NaN box_2d", ms: dt };
-    return {
-      ok: true,
-      ymin: Math.max(0, Math.min(1000, ymin)),
-      xmin: Math.max(0, Math.min(1000, xmin)),
-      ymax: Math.max(0, Math.min(1000, ymax)),
-      xmax: Math.max(0, Math.min(1000, xmax)),
-      ms: dt,
-    };
-  } catch (e) {
-    return { ok: false, error: `Grounder error: ${e.message}`, ms: Date.now() - t0 };
+    { thinkingBudget: 0, timeoutMs: 4800 }
+  );
+  if (!r.ok) return r;
+  if (!r.data.found) return { ok: false, error: `Not visible: ${description}`, ms: r.ms };
+  const box = r.data.box_2d || r.data.box;
+  if (!Array.isArray(box) || box.length !== 4 || box.some((n) => Number.isNaN(Number(n)))) {
+    return { ok: false, error: "Invalid box_2d", ms: r.ms };
   }
+  const [ymin, xmin, ymax, xmax] = box.map((n) => Math.max(0, Math.min(1000, Number(n))));
+  return { ok: true, ymin, xmin, ymax, xmax, model: r.model, ms: r.ms };
 }
 
-async function resolveTarget(target, label = "", monitor = defaultMonitor) {
+// Single-shot dual grounding for drag_target (both start & end in 1 API call!)
+async function groundDragPair(jpegBase64, fromDesc, toDesc) {
+  const r = await callGeminiJson(
+    [
+      { inlineData: { mimeType: "image/jpeg", data: jpegBase64 } },
+      {
+        text:
+          `We need to drag FROM "${fromDesc}" TO "${toDesc}" on this screenshot.\n` +
+          `Return ONLY JSON with tight bounding boxes normalized 0..1000:\n` +
+          `{"found": true, "from_box": [ymin, xmin, ymax, xmax], "to_box": [ymin, xmin, ymax, xmax]}.\n` +
+          `If either item is not visible, return {"found": false, "reason": "..."}.`,
+      },
+    ],
+    {
+      type: "OBJECT",
+      properties: {
+        found: { type: "BOOLEAN" },
+        from_box: { type: "ARRAY", items: { type: "NUMBER" } },
+        to_box: { type: "ARRAY", items: { type: "NUMBER" } },
+        reason: { type: "STRING" },
+      },
+      required: ["found"],
+    },
+    { thinkingBudget: 0, timeoutMs: 5500 }
+  );
+  if (!r.ok) return r;
+  if (!r.data.found) return { ok: false, error: r.data.reason || "Drag targets not visible", ms: r.ms };
+  const fb = r.data.from_box, tb = r.data.to_box;
+  if (!Array.isArray(fb) || fb.length !== 4 || !Array.isArray(tb) || tb.length !== 4) {
+    return { ok: false, error: "Invalid drag boxes", ms: r.ms };
+  }
+  return { ok: true, from_box: fb.map(Number), to_box: tb.map(Number), model: r.model, ms: r.ms };
+}
+
+function mentionsTaskbar(text) {
+  return /\b(taskbar|start button|start menu|system tray|clock|notification area)\b/i.test(text || "");
+}
+
+// 4-Tier Fast Target Resolver:
+//   Tier 1:   Windows UI Automation (~50ms, 0px)
+//   Tier 1.5: Warm Offline Windows OCR (~150ms, 0 API cost, exact word/phrase span!)
+//   Tier 2:   Vision single-shot w/ automatic failover (~1s)
+//   Tier 3:   Zoom crop ONLY for truly tiny targets (boxW < 75 && boxH < 75!), clamped to workArea!
+async function resolveTarget(target, label = "", monitor = defaultMonitor, { shareFrame = true } = {}) {
+  const allowTaskbar = mentionsTaskbar(`${label} ${target}`);
+  const workH = (screenInfo.monitors?.[0]?.workH) || 1020;
+
+  // Tier 1: Native Windows UI Automation
   const uiaQuery = (label || (target.length <= 28 ? target : "")).trim();
   if (uiaQuery) {
     const t0 = Date.now();
-    const uia = await callHost("uia_find", { query: uiaQuery }, 2000);
-    if (uia.ok && uia.found && uia.score >= 85) {
+    const uia = await callHost("uia_find", { query: uiaQuery }, 1800);
+    if (uia.ok && uia.found && uia.score >= 85 && (allowTaskbar || uia.cy < workH)) {
       return {
-        ok: true,
-        source: "UIA exact",
-        px: uia.cx, py: uia.cy,
-        rx: uia.x, ry: uia.y, rw: uia.w, rh: uia.h,
-        label: uia.name,
-        ms: Date.now() - t0,
-        monitor,
+        ok: true, source: "UIA exact",
+        px: uia.cx, py: uia.cy, rx: uia.x, ry: uia.y, rw: uia.w, rh: uia.h,
+        label: uia.name, ms: Date.now() - t0, monitor, allowTaskbar, workH,
       };
     }
   }
 
-  const cap = await callHost("capture", { monitor, maxWidth: 1280, quality: 82 });
-  if (!cap.ok || !cap.data) return { ok: false, error: cap.error || "Capture failed" };
-  if (!suppressCapture) sendScreenFrame(cap.data);
-
-  const regX = Number(cap.regionX ?? 0);
-  const regY = Number(cap.regionY ?? 0);
-  const regW = Number(cap.regionW || screenInfo.width || 1920);
-  const regH = Number(cap.regionH || screenInfo.height || 1080);
-
-  const g1 = await groundWithVision(cap.data, label ? `${label} (${target})` : target);
-  if (g1.ok) {
-    let bx1 = regX + (g1.xmin / 1000) * regW, by1 = regY + (g1.ymin / 1000) * regH;
-    let bx2 = regX + (g1.xmax / 1000) * regW, by2 = regY + (g1.ymax / 1000) * regH;
-    let px = Math.round((bx1 + bx2) / 2), py = Math.round((by1 + by2) / 2);
-    let totalMs = g1.ms, source = "vision";
-
-    if (g1.xmax - g1.xmin < 95 || g1.ymax - g1.ymin < 95) {
-      const cropW = Math.min(460, regW), cropH = Math.min(300, regH);
-      const cropX = Math.max(regX, Math.min(regX + regW - cropW, Math.round(px - cropW / 2)));
-      const cropY = Math.max(regY, Math.min(regY + regH - cropH, Math.round(py - cropH / 2)));
-      const crop = await callHost("crop_capture", { x: cropX, y: cropY, w: cropW, h: cropH, maxWidth: 920, quality: 88 });
-      if (crop.ok && crop.data) {
-        const g2 = await groundWithVision(crop.data, target);
-        totalMs += g2.ms;
-        if (g2.ok) {
-          bx1 = cropX + (g2.xmin / 1000) * cropW;
-          by1 = cropY + (g2.ymin / 1000) * cropH;
-          bx2 = cropX + (g2.xmax / 1000) * cropW;
-          by2 = cropY + (g2.ymax / 1000) * cropH;
-          px = Math.round((bx1 + bx2) / 2);
-          py = Math.round((by1 + by2) / 2);
-          source = "vision+zoom";
-        }
+  // Tier 1.5: Warm Offline Windows OCR (FREE & ~150ms!) for explicit text labels
+  const ocrQuery = (label || "").trim();
+  if (ocrFirst && ocrQuery && ocrQuery.length >= 2 && ocrQuery.length <= 36) {
+    const tOcr = Date.now();
+    const ocr = await callHost("ocr", { monitor, query: ocrQuery }, 3500);
+    if (ocr.ok && Array.isArray(ocr.matches) && ocr.matches.length > 0) {
+      // Filter out taskbar hits unless user explicitly asked for taskbar
+      const valid = ocr.matches.filter((m) => allowTaskbar || m.cy < workH);
+      const best =
+        valid.find((m) => m.exact) ||
+        valid.find((m) => m.isSpan) ||
+        valid.find((m) => !m.isLine) ||
+        valid[0];
+      if (best) {
+        return {
+          ok: true, source: "OCR warm",
+          px: best.cx, py: best.cy, rx: best.x, ry: best.y,
+          rw: Math.max(14, best.w), rh: Math.max(14, best.h),
+          label: best.text, ms: Date.now() - tOcr, monitor, allowTaskbar, workH,
+        };
       }
     }
+  }
 
+  // Tier 2: Fresh screenshot + Vision single-shot with failover
+  const cap = await callHost("capture", { monitor, maxWidth: 1280, quality: 82 });
+  if (!cap.ok || !cap.data) return { ok: false, error: cap.error || "Capture failed", blocked: cap.blocked };
+  if (shareFrame) sendScreenFrame(cap.data);
+
+  const regX = Number(cap.regionX ?? 0), regY = Number(cap.regionY ?? 0);
+  const regW = Number(cap.regionW || screenInfo.width || 1920);
+  const regH = Number(cap.regionH || screenInfo.height || 1080);
+  const waBottom = Number(cap.workY ?? regY) + Number(cap.workH || regH);
+
+  const g1 = await groundBox(cap.data, label ? `${label} (${target})` : target, { allowTaskbar });
+  if (!g1.ok) return g1;
+
+  let bx1 = regX + (g1.xmin / 1000) * regW, by1 = regY + (g1.ymin / 1000) * regH;
+  let bx2 = regX + (g1.xmax / 1000) * regW, by2 = regY + (g1.ymax / 1000) * regH;
+  let px = Math.round((bx1 + bx2) / 2), py = Math.round((by1 + by2) / 2);
+  let totalMs = g1.ms, source = `vision(${g1.model.replace("gemini-", "")})`;
+
+  // Tier 3: Zoom crop ONLY for truly tiny targets (BOTH narrow AND short!)
+  if (g1.xmax - g1.xmin < 75 && g1.ymax - g1.ymin < 75) {
+    const cropW = Math.min(440, regW), cropH = Math.min(280, regH);
+    const maxCropY = allowTaskbar ? regY + regH - cropH : Math.max(regY, waBottom - cropH);
+    const cropX = Math.max(regX, Math.min(regX + regW - cropW, Math.round(px - cropW / 2)));
+    const cropY = Math.max(regY, Math.min(maxCropY, Math.round(py - cropH / 2)));
+    const crop = await callHost("crop_capture", { x: cropX, y: cropY, w: cropW, h: cropH, maxWidth: 880, quality: 88 });
+    if (crop.ok && crop.data) {
+      const g2 = await groundBox(crop.data, target, { allowTaskbar });
+      totalMs += g2.ms;
+      if (g2.ok) {
+        bx1 = cropX + (g2.xmin / 1000) * cropW;
+        by1 = cropY + (g2.ymin / 1000) * cropH;
+        bx2 = cropX + (g2.xmax / 1000) * cropW;
+        by2 = cropY + (g2.ymax / 1000) * cropH;
+        px = Math.round((bx1 + bx2) / 2);
+        py = Math.round((by1 + by2) / 2);
+        source = "vision+zoom";
+      }
+    }
+  }
+
+  // Taskbar misclick guard: never click into the taskbar unless explicitly requested
+  if (!allowTaskbar && py >= waBottom) {
     return {
-      ok: true, source,
-      px: Math.max(regX, Math.min(regX + regW - 1, px)),
-      py: Math.max(regY, Math.min(regY + regH - 1, py)),
-      rx: Math.round(bx1),
-      ry: Math.round(by1),
-      rw: Math.max(12, Math.round(bx2 - bx1)),
-      rh: Math.max(12, Math.round(by2 - by1)),
-      label: target,
+      ok: false,
+      error: `Blocked accidental taskbar click at y=${py} (workArea bottom=${waBottom}). Try som_screen or a clearer target description.`,
       ms: totalMs,
-      activeWindow: cap.activeWindow,
-      monitor,
     };
   }
 
-  // Tier 4 fallback: Offline Windows OCR (rescues canvas/Electron/remote text)
-  const ocrQuery = (label || target).trim();
-  if (ocrFallback && ocrQuery && ocrQuery.length <= 40) {
-    const tOcr = Date.now();
-    const ocr = await callHost("ocr", { monitor, query: ocrQuery }, 14000);
-    if (ocr.ok && Array.isArray(ocr.matches) && ocr.matches.length > 0) {
-      const m = ocr.matches.find((x) => !x.isLine) || ocr.matches[0];
-      return {
-        ok: true,
-        source: "OCR offline",
-        px: m.cx, py: m.cy,
-        rx: m.x, ry: m.y, rw: Math.max(12, m.w), rh: Math.max(12, m.h),
-        label: m.text,
-        ms: Date.now() - tOcr,
-        activeWindow: cap.activeWindow,
-        monitor,
-      };
-    }
-  }
-
-  return g1;
+  return {
+    ok: true, source,
+    px: Math.max(regX, Math.min(regX + regW - 1, px)),
+    py: Math.max(regY, Math.min(regY + regH - 1, py)),
+    rx: Math.round(bx1), ry: Math.round(by1),
+    rw: Math.max(12, Math.round(bx2 - bx1)), rh: Math.max(12, Math.round(by2 - by1)),
+    label: target, ms: totalMs, activeWindow: cap.activeWindow, monitor, allowTaskbar, workH: waBottom,
+  };
 }
 
-async function verifiedClickAt(px, py, rx, ry, rw, rh, label, source, locatorMs, button, clicks, monitor) {
+async function verifiedClickAt(px, py, rx, ry, rw, rh, label, source, locatorMs, button, clicks, monitor, allowTaskbar = false, shareFrame = true) {
   await callHost("highlight", { x: rx, y: ry, w: rw, h: rh });
   await callHost("snapshot_verify", { monitor, mode: "save" }, 3000);
   const clk = await callHost("click", {
@@ -674,133 +691,237 @@ async function verifiedClickAt(px, py, rx, ry, rw, rh, label, source, locatorMs,
     coordSpace: "pixel",
     monitor,
   });
-  let after;
-  if (suppressCapture) {
-    await new Promise((r) => setTimeout(r, 220));
-    after = await callHost("snapshot_verify", { monitor, mode: "compare" }, 3000);
-  } else {
-    after = await captureAndShare(300, 74, monitor, "compare");
-  }
-  const changed = after.ok && !after.skipped ? Boolean(after.changed) : true;
-  const windowChanged = after.ok ? Boolean(after.windowChanged) : false;
-  const diff = typeof after.diff === "number" ? after.diff : null;
-  const res = {
+  const after = await captureAndShare(280, 74, monitor, "compare", shareFrame);
+  const diff = typeof after.diff === "number" ? after.diff : 0;
+  const windowChanged = Boolean(after.windowChanged);
+  const activeWin = String(after.activeWindow || "");
+  const hitEmptyTaskbar = !allowTaskbar && windowChanged && activeWin === "" && diff < 1.5;
+  const changed = !hitEmptyTaskbar && (diff >= 1.0 || windowChanged);
+
+  return {
     ...clk,
     locator: source,
     locatorMs,
-    verified: changed || windowChanged,
+    verified: changed,
     changed,
     diff,
     windowChanged,
-    activeWindowAfter: after.activeWindow,
-    note: changed || windowChanged
+    activeWindowAfter: activeWin,
+    note: hitEmptyTaskbar
+      ? "WARNING: Click appears to have hit the empty taskbar (activeWindow became blank). Do NOT claim success — re-check target!"
+      : changed
       ? "Click verified — screen updated."
-      : "WARNING: Screen did not visibly change after click (diff=" + diff + "). Check see_screen or try som_screen/OCR before claiming success.",
+      : `WARNING: Screen did not visibly change after click (diff=${diff}). Try som_screen or a different target.`,
   };
-  return res;
 }
 
-async function planTask(goal) {
-  const t0 = Date.now();
-  const [cap, wins, uia] = await Promise.all([
-    callHost("capture", { monitor: defaultMonitor, maxWidth: 1280, quality: 78 }),
-    callHost("list_windows", {}),
-    callHost("uia_list", { limit: 35 }),
-  ]);
-  if (cap.ok && cap.data) sendScreenFrame(cap.data);
+// Optional Chromium CDP Bridge (instant <30ms tab list & switch when debugging port is active)
+async function fetchCdpTabs() {
+  for (const port of cdpPorts) {
+    try {
+      const r = await fetch(`http://127.0.0.1:${port}/json/list`, { signal: AbortSignal.timeout(450) });
+      if (!r.ok) continue;
+      const list = await r.json();
+      const pages = (list || []).filter((t) => t.type === "page" && t.url && !t.url.startsWith("devtools://"));
+      if (pages.length) return { ok: true, port, tabs: pages };
+    } catch {}
+  }
+  return { ok: false, error: "No Chromium CDP port active (launch browser with --remote-debugging-port=9222 for instant <30ms tab control)." };
+}
 
-  const winList = (wins.windows || []).slice(0, 12).map((w) => `- ${w.process}: "${w.title}"${w.minimized ? " [minimized]" : ""}`).join("\n");
-  const uiaList = (uia.elements || []).slice(0, 30).map((e) => `- ${e.type} "${e.name}"`).join("\n");
+async function switchTabCdpOrVisual(query, monitor = defaultMonitor) {
+  const q = String(query || "").trim();
+  if (!q) return { ok: false, error: "Provide a tab title or site name." };
+  const cdp = await fetchCdpTabs();
+  if (cdp.ok) {
+    const ql = q.toLowerCase();
+    const match = cdp.tabs.find((t) => (t.title || "").toLowerCase().includes(ql) || (t.url || "").toLowerCase().includes(ql));
+    if (match) {
+      await fetch(`http://127.0.0.1:${cdp.port}/json/activate/${match.id}`, { signal: AbortSignal.timeout(1000) });
+      await callHost("focus_window", { query: process.env.PC_PILOT_BROWSER || "ego" });
+      await captureAndShare(250, 74, monitor);
+      return { ok: true, method: "cdp", title: match.title, url: match.url };
+    }
+  }
+  // Fallback: locate the tab cleanly with OCR-first / Vision in top strip!
+  const loc = await resolveTarget(`browser tab titled "${q}" at the very top tab bar`, q, monitor);
+  if (!loc.ok) return { ok: false, error: loc.error };
+  return await verifiedClickAt(loc.px, loc.py, loc.rx, loc.ry, loc.rw, loc.rh, q, `tab:${loc.source}`, loc.ms, "left", 1, monitor);
+}
 
-  const body = {
-    contents: [
-      {
-        role: "user",
-        parts: [
-          ...(cap.ok && cap.data ? [{ inlineData: { mimeType: "image/jpeg", data: cap.data } }] : []),
-          {
-            text:
-              `Goal: "${goal}"\n` +
-              `Active window: ${cap.activeProcess || "?"} — "${cap.activeWindow || ""}"\n` +
-              `Open windows:\n${winList || "(none)"}\n` +
-              `Interactive UI controls on active window:\n${uiaList || "(none)"}\n\n` +
-              `Available tools: batch_actions, som_screen, click_mark, click_target(target, label), point_at, annotate_screen, read_screen_text, list_monitors, web_search, open_app, search_files, focus_window, close_window, minimize_window, maximize_window, quit_self, type_text, paste_text, get_clipboard, set_clipboard, system_control, save_screenshot, system_info, set_timer, press_key, scroll, wait.\n` +
-              `Give a concise 2-5 step execution plan using exact, surgical tools (batch_actions when chaining keyboard/window steps; never Alt+F4). Return plain short bullets.`,
-          },
-        ],
+// AUTONOMOUS AGENT LOOP (Pillar 1): observe -> think -> act -> verify -> repeat until DONE!
+async function runAutonomousTask(goal, maxSteps = 8) {
+  const stepsLimit = Math.max(1, Math.min(15, Number(maxSteps || 8)));
+  const controller = new AbortController();
+  activeTaskAbort = controller;
+  const history = [];
+  let stuckCount = 0;
+  const tStart = Date.now();
+
+  console.log(`\x1b[34m🤖 Agent starting:\x1b[0m "${goal}" (max ${stepsLimit} steps)`);
+  logEvent("agent_start", { goal, maxSteps: stepsLimit });
+
+  const agentSchema = {
+    type: "OBJECT",
+    properties: {
+      thought: { type: "STRING", description: "Brief reasoning about current screen state and next move." },
+      action: {
+        type: "STRING",
+        description: "One of: done, blocked, click_target, drag_target, type_text, press_key, scroll, open_app, web_search, switch_tab, window_control, wait",
       },
-    ],
-    generationConfig: { temperature: 0.1, thinkingConfig: { thinkingBudget: 512 } },
+      args_json: { type: "STRING", description: "JSON string of tool arguments (e.g. '{\"target\":\"...\",\"label\":\"...\"}' or '{\"from_target\":\"...\",\"to_target\":\"...\"}')." },
+      summary: { type: "STRING", description: "Short summary when action='done' or 'blocked'." },
+    },
+    required: ["thought", "action"],
   };
 
   try {
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GROUNDER_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        signal: AbortSignal.timeout(12000),
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
+    for (let step = 1; step <= stepsLimit; step++) {
+      if (controller.signal.aborted || shuttingDown) {
+        return { ok: false, cancelled: true, stepsRun: step - 1, summary: "Task stopped by user." };
       }
-    );
-    const j = await res.json();
-    const planText = j.candidates?.[0]?.content?.parts?.map((p) => p.text).filter(Boolean).join("\n") || "";
-    return { ok: Boolean(planText), plan: planText || "No plan returned", activeWindow: cap.activeWindow, ms: Date.now() - t0 };
-  } catch (e) {
-    return { ok: false, error: `Planner error: ${e.message}`, ms: Date.now() - t0 };
+      const capErr = checkCostCap();
+      if (capErr) return { ok: false, error: capErr, stepsRun: step - 1 };
+
+      hud("Thinking", `Agent ${step}/${stepsLimit}: observing...`);
+      const [cap, wins] = await Promise.all([
+        callHost("capture", { monitor: defaultMonitor, maxWidth: 1280, quality: 78 }),
+        callHost("list_windows", {}),
+      ]);
+      if (!cap.ok || !cap.data) {
+        return { ok: false, blocked: cap.blocked, error: cap.error || "Capture failed", stepsRun: step - 1 };
+      }
+      sendScreenFrame(cap.data);
+
+      const recentText = history.slice(-5).map((h) => `Step ${h.step}: ${h.action}(${h.args}) -> ok=${h.ok}, changed=${h.changed}, diff=${h.diff} ${h.note || ""}`).join("\n");
+      const stuckHint = stuckCount >= 2
+        ? "\nCRITICAL: Your last 2 actions produced NO visual change! Do NOT repeat the same action or coordinates — pick a completely different element, check the exact visual layout, or return action='blocked'."
+        : "";
+
+      const dec = await callGeminiJson(
+        [
+          { inlineData: { mimeType: "image/jpeg", data: cap.data } },
+          {
+            text:
+              `You are an autonomous Windows desktop agent executing a multi-step goal.\n` +
+              `GOAL: "${goal}"\n` +
+              `STEP: ${step} of ${stepsLimit}\n` +
+              `Active window: ${cap.activeProcess || "?"} — "${cap.activeWindow || ""}"\n` +
+              `Open windows: ${(wins.windows || []).slice(0, 8).map((w) => `${w.process}:"${w.title}"`).join(" | ")}\n` +
+              `History:\n${recentText || "(none yet)"}${stuckHint}\n\n` +
+              `Choose ONE next action:\n` +
+              `- done (goal is clearly achieved on the current screenshot)\n` +
+              `- blocked (cannot proceed without user input / password / confirmation)\n` +
+              `- click_target: {"target":"...","label":"..."}\n` +
+              `- drag_target: {"from_target":"...","to_target":"..."}\n` +
+              `- type_text: {"text":"...","pressEnter":false}\n` +
+              `- press_key: {"keys":"..."}\n` +
+              `- scroll: {"direction":"down","amount":5}\n` +
+              `- open_app: {"app":"..."}\n` +
+              `- web_search: {"query":"..."}\n` +
+              `- switch_tab: {"query":"..."}\n` +
+              `- window_control: {"action":"focus|close|minimize|maximize","query":"..."}\n` +
+              `- wait: {"ms":1000}\n` +
+              `IMPORTANT: Never claim 'done' unless the screenshot actually proves it! For puzzles/games like Sumbreak, describe the exact grid position (e.g. 'the 4 tile in row 2 column 3') in drag_target.`,
+          },
+        ],
+        agentSchema,
+        { thinkingBudget: 512, timeoutMs: 11000, temperature: 0.1 }
+      );
+
+      if (!dec.ok) {
+        return { ok: false, error: dec.error, stepsRun: step - 1, ms: Date.now() - tStart };
+      }
+
+      const plan = dec.data;
+      let stepArgs = {};
+      if (plan.args_json) {
+        try { stepArgs = JSON.parse(plan.args_json); } catch {}
+      }
+      console.log(`   \x1b[34m[${step}/${stepsLimit}]\x1b[0m ${plan.thought} → \x1b[33m${plan.action}\x1b[0m ${JSON.stringify(stepArgs)}`);
+      logEvent("agent_step", { step, thought: plan.thought, action: plan.action, args: stepArgs });
+
+      if (plan.action === "done") {
+        const res = { ok: true, done: true, stepsRun: step - 1, ms: Date.now() - tStart, summary: plan.summary || plan.thought };
+        logEvent("agent_done", res);
+        return res;
+      }
+      if (plan.action === "blocked") {
+        const res = { ok: false, blocked: true, stepsRun: step - 1, ms: Date.now() - tStart, summary: plan.summary || plan.thought };
+        logEvent("agent_blocked", res);
+        return res;
+      }
+
+      hud("Acting", `Agent ${step}/${stepsLimit}: ${plan.action}`);
+      const stRes = await executeTool({ name: plan.action, args: stepArgs }, true);
+      const changed = stRes.changed !== undefined ? Boolean(stRes.changed) : Boolean(stRes.ok);
+      if (!changed || !stRes.ok) stuckCount++; else stuckCount = 0;
+
+      history.push({
+        step,
+        action: plan.action,
+        args: JSON.stringify(stepArgs).slice(0, 100),
+        ok: Boolean(stRes.ok),
+        changed,
+        diff: stRes.diff ?? null,
+        note: stRes.error || stRes.note || "",
+      });
+    }
+
+    return {
+      ok: true,
+      done: false,
+      stepsRun: stepsLimit,
+      ms: Date.now() - tStart,
+      summary: `Completed ${stepsLimit} steps. Last: ${history[history.length - 1]?.action || "none"}. Ask me to continue if more steps are needed.`,
+    };
+  } finally {
+    if (activeTaskAbort === controller) activeTaskAbort = null;
   }
 }
 
 function recordAction(name, args, result) {
   const sig = `${name}:${JSON.stringify(args)}`;
-  recentActions.push({ sig, name, ok: Boolean(result.ok), at: Date.now() });
+  const ineffective = !result.ok || result.changed === false || result.verified === false;
+  recentActions.push({ sig, name, ok: Boolean(result.ok), ineffective, at: Date.now() });
   if (recentActions.length > 6) recentActions.shift();
   const tail = recentActions.slice(-2);
-  if (tail.length === 2 && !tail[0].ok && !tail[1].ok && tail[0].sig === tail[1].sig) {
-    return "STOP repeating this exact failing action. Call see_screen, som_screen, read_screen_text, or think_and_plan and try a different approach.";
+  if (tail.length === 2 && tail[0].ineffective && tail[1].ineffective && tail[0].sig === tail[1].sig) {
+    return "STOP repeating this exact ineffective action (screen did not change or action failed twice). Switch strategy or call run_task/som_screen.";
   }
   return null;
 }
 
-const BATCH_ALLOWED = new Set([
-  "focus_window", "open_app", "click_target", "click_mark", "uia_action", "type_text", "paste_text",
-  "press_key", "scroll", "wait", "system_control", "close_window", "minimize_window", "maximize_window",
-]);
-
-async function executeTool(call, inBatch = false) {
+async function executeTool(call, inAgent = false) {
   const name = call.name;
   const args = call.args || {};
   const mon = String(args.monitor || defaultMonitor);
-  isActing = true;
-  if (!inBatch) {
-    const preview = args.label || args.target || args.app || args.query || args.action || args.goal || args.text || args.keys || (args.id !== undefined ? `#${args.id}` : "");
-    hud(name === "think_and_plan" ? "Thinking" : "Acting", `${name}: ${String(preview).slice(0, 26)}`);
+  if (!inAgent) isActing = true;
+
+  const preview = args.label || args.target || args.from_target || args.goal || args.app || args.query || args.action || args.text || args.keys || (args.id !== undefined ? `#${args.id}` : "");
+  if (!inAgent) {
+    hud(name === "run_task" ? "Thinking" : "Acting", `${name}: ${String(preview).slice(0, 26)}`);
     console.log(`\x1b[33m⚡ ${name}\x1b[0m ${JSON.stringify(args)}`);
   }
 
+  const t0 = Date.now();
   let result;
-  if (name === "see_screen") {
+
+  if (name === "run_task") {
+    result = await runAutonomousTask(String(args.goal || ""), Number(args.maxSteps || 8));
+  } else if (name === "see_screen") {
     const [cap, wins] = await Promise.all([captureAndShare(0, 76, mon), callHost("list_windows", {})]);
     result = cap.ok
       ? {
           ok: true,
           activeWindow: cap.activeWindow,
           activeProcess: cap.activeProcess,
-          region: { x: cap.regionX, y: cap.regionY, w: cap.regionW, h: cap.regionH },
           openWindows: (wins.windows || []).slice(0, 10).map((w) => `${w.process}: ${w.title}`),
           note: "Fresh screenshot sent.",
         }
-      : { ok: false, error: cap.error || "Capture failed" };
-  } else if (name === "list_monitors") {
-    result = await callHost("list_monitors", {});
+      : { ok: false, blocked: cap.blocked, error: cap.error || "Capture failed" };
   } else if (name === "som_screen") {
-    const som = await callHost("som_capture", {
-      monitor: mon,
-      limit: 45,
-      maxWidth: 1280,
-      quality: 80,
-      flash: args.flash ? "true" : "false",
-    }, 10000);
+    const som = await callHost("som_capture", { monitor: mon, limit: 45, maxWidth: 1280, quality: 80, flash: args.flash ? "true" : "false" }, 10000);
     if (som.ok && som.data) {
       lastSomMarks = new Map();
       const summary = [];
@@ -809,13 +930,7 @@ async function executeTool(call, inBatch = false) {
         summary.push(`[${mk.id}] ${mk.type} "${mk.name}"`);
       }
       sendScreenFrame(som.data);
-      result = {
-        ok: true,
-        count: som.count,
-        activeWindow: som.activeWindow,
-        marks: summary.slice(0, 45),
-        note: "Set-of-Marks tagged screenshot sent. Call click_mark(id) for instant 0px exact clicks.",
-      };
+      result = { ok: true, count: som.count, activeWindow: som.activeWindow, marks: summary.slice(0, 45), note: "SoM screenshot sent. Call click_mark(id)." };
     } else {
       result = { ok: false, error: som.error || "SoM capture failed" };
     }
@@ -826,11 +941,60 @@ async function executeTool(call, inBatch = false) {
       result = { ok: false, error: `Unknown mark #${idNum}. Call som_screen first.` };
     } else {
       console.log(`   \x1b[36m◎ SoM #${idNum}\x1b[0m "${mk.name}" → (${mk.cx}, ${mk.cy})`);
-      result = await verifiedClickAt(
-        mk.cx, mk.cy, mk.rx, mk.ry, mk.w, mk.h,
-        mk.name, `SoM #${idNum}`, 0,
-        args.button, args.clicks, mk.monitor || mon
-      );
+      result = await verifiedClickAt(mk.cx, mk.cy, mk.rx, mk.ry, mk.w, mk.h, mk.name, `SoM #${idNum}`, 0, args.button, args.clicks, mk.monitor || mon, true, !inAgent);
+    }
+  } else if (name === "click_target") {
+    const loc = await resolveTarget(String(args.target || "").trim(), String(args.label || "").trim(), mon, { shareFrame: !inAgent });
+    if (!loc.ok) {
+      result = { ok: false, blocked: loc.blocked, error: loc.error, ms: loc.ms };
+    } else {
+      console.log(`   \x1b[36m◎ ${loc.source}\x1b[0m "${loc.label}" → (${loc.px}, ${loc.py}) in ${loc.ms}ms`);
+      result = await verifiedClickAt(loc.px, loc.py, loc.rx, loc.ry, loc.rw, loc.rh, loc.label, loc.source, loc.ms, args.button, args.clicks, loc.monitor || mon, loc.allowTaskbar, !inAgent);
+    }
+  } else if (name === "drag_target") {
+    const fromDesc = String(args.from_target || "").trim();
+    const toDesc = String(args.to_target || "").trim();
+    const cap = await callHost("capture", { monitor: mon, maxWidth: 1280, quality: 82 });
+    if (!cap.ok || !cap.data) {
+      result = { ok: false, blocked: cap.blocked, error: cap.error || "Capture failed before drag" };
+    } else {
+      const pair = await groundDragPair(cap.data, fromDesc, toDesc);
+      if (!pair.ok) {
+        result = { ok: false, error: pair.error, ms: pair.ms };
+      } else {
+        const regX = Number(cap.regionX ?? 0), regY = Number(cap.regionY ?? 0);
+        const regW = Number(cap.regionW || 1920), regH = Number(cap.regionH || 1080);
+        const [fy1, fx1, fy2, fx2] = pair.from_box;
+        const [ty1, tx1, ty2, tx2] = pair.to_box;
+        const p1x = Math.round(regX + ((fx1 + fx2) / 2000) * regW);
+        const p1y = Math.round(regY + ((fy1 + fy2) / 2000) * regH);
+        const p2x = Math.round(regX + ((tx1 + tx2) / 2000) * regW);
+        const p2y = Math.round(regY + ((ty1 + ty2) / 2000) * regH);
+        console.log(`   \x1b[36m◎ drag\x1b[0m (${p1x},${p1y}) → (${p2x},${p2y}) in ${pair.ms}ms`);
+        await callHost("snapshot_verify", { monitor: mon, mode: "save" }, 3000);
+        const dr = await callHost("drag", { x1: p1x, y1: p1y, x2: p2x, y2: p2y, coordSpace: "pixel", monitor: mon });
+        const after = await captureAndShare(320, 76, mon, "compare", !inAgent);
+        const diff = typeof after.diff === "number" ? after.diff : 0;
+        const changed = diff >= 0.8 || Boolean(after.windowChanged);
+        result = {
+          ...dr,
+          grounderMs: pair.ms,
+          verified: changed,
+          changed,
+          diff,
+          note: changed ? "Drag verified — screen updated." : `WARNING: Screen did not change after drag (diff=${diff}). Re-check exact tile positions!`,
+        };
+      }
+    }
+  } else if (name === "point_at") {
+    const loc = await resolveTarget(String(args.target || "").trim(), String(args.label || "").trim(), mon, { shareFrame: !inAgent });
+    if (!loc.ok) {
+      result = { ok: false, error: loc.error, ms: loc.ms };
+    } else {
+      console.log(`   \x1b[36m◎ ${loc.source}\x1b[0m "${loc.label}" → (${loc.px}, ${loc.py}) in ${loc.ms}ms`);
+      await callHost("highlight", { x: loc.rx, y: loc.ry, w: loc.rw, h: loc.rh });
+      const mv = await callHost("move", { x: loc.px, y: loc.py, coordSpace: "pixel", ghostOnly: "true", label: String(args.label || args.target || "").slice(0, 26), monitor: loc.monitor || mon });
+      result = { ...mv, locator: loc.source, locatorMs: loc.ms };
     }
   } else if (name === "annotate_screen") {
     if (args.clear) {
@@ -838,7 +1002,7 @@ async function executeTool(call, inBatch = false) {
     } else if (!args.target) {
       result = { ok: false, error: "Provide 'target' or set clear=true." };
     } else {
-      const loc = await resolveTarget(String(args.target || "").trim(), String(args.label || "").trim(), mon);
+      const loc = await resolveTarget(String(args.target || "").trim(), String(args.label || "").trim(), mon, { shareFrame: false });
       if (!loc.ok) {
         result = { ok: false, error: loc.error, ms: loc.ms };
       } else {
@@ -851,154 +1015,88 @@ async function executeTool(call, inBatch = false) {
           ttlMs: Number(args.ttlMs || 4500),
         });
         result.locator = loc.source;
-        result.target = loc.label;
       }
-    }
-  } else if (name === "uia_action") {
-    const mode = String(args.mode || "invoke").toLowerCase();
-    const query = String(args.query || "").trim();
-    if (!query) {
-      result = { ok: false, error: "Provide 'query' control name." };
-    } else if (mode === "set_value") {
-      result = await callHost("uia_set_value", { query, value: String(args.value || "") });
-      await captureAndShare(250, 74, mon);
-    } else {
-      result = await callHost("uia_invoke", { query });
-      await captureAndShare(300, 74, mon);
     }
   } else if (name === "read_screen_text") {
-    const ocr = await callHost("ocr", { monitor: mon, query: String(args.query || "") }, 15000);
+    const ocr = await callHost("ocr", { monitor: mon, query: String(args.query || "") }, 8000);
     result = ocr.ok
-      ? {
-          ok: true,
-          text: ocr.text,
-          lineCount: ocr.lineCount,
-          matches: (ocr.matches || []).slice(0, 15),
-        }
-      : { ok: false, error: ocr.error || "OCR failed" };
-  } else if (name === "batch_actions") {
-    const steps = Array.isArray(args.steps) ? args.steps.slice(0, 12) : [];
-    const stopOnError = args.stopOnError !== false;
-    if (!steps.length) {
-      result = { ok: false, error: "steps array is empty." };
-    } else {
-      const t0 = Date.now();
-      const log = [];
-      let allOk = true;
-      suppressCapture = true;
-      try {
-        for (let i = 0; i < steps.length; i++) {
-          const st = steps[i] || {};
-          const act = String(st.action || "").trim();
-          if (!BATCH_ALLOWED.has(act)) {
-            log.push({ step: i + 1, action: act, ok: false, error: `Action '${act}' not allowed in batch.` });
-            allOk = false;
-            if (stopOnError) break;
-            continue;
-          }
-          const stRes = await executeTool({ name: act, args: st.args || {} }, true);
-          log.push({ step: i + 1, action: act, ok: Boolean(stRes.ok), error: stRes.error });
-          if (!stRes.ok) {
-            allOk = false;
-            if (stopOnError) break;
-          }
-          const wm = Math.max(0, Math.min(3000, Number(st.waitMs || 0)));
-          if (wm > 0) await new Promise((r) => setTimeout(r, wm));
-        }
-      } finally {
-        suppressCapture = false;
-      }
-      const after = await captureAndShare(250, 74, mon);
-      result = {
-        ok: allOk,
-        stepsRun: log.length,
-        totalSteps: steps.length,
-        ms: Date.now() - t0,
-        results: log,
-        activeWindowAfter: after.activeWindow,
-        note: "Single post-batch screenshot sent.",
-      };
-    }
-  } else if (name === "think_and_plan") {
-    result = await planTask(String(args.goal || ""));
-    if (result.ok) console.log(`\x1b[34m🧠 plan (${result.ms}ms):\x1b[0m\n${result.plan}`);
+      ? { ok: true, text: ocr.text, lineCount: ocr.lineCount, matches: (ocr.matches || []).slice(0, 15) }
+      : { ok: false, blocked: ocr.blocked, error: ocr.error || "OCR failed" };
   } else if (name === "web_search") {
     const q = String(args.query || "").trim();
     const url = `https://www.google.com/search?q=${encodeURIComponent(q)}`;
     result = await callHost("open_app", { app: url });
-    const after = await captureAndShare(1500, 76, mon);
-    result = { ...result, query: q, url, activeWindowAfter: after.activeWindow, note: "Waited for Google results and sent fresh screenshot." };
-  } else if (name === "click_target") {
-    const loc = await resolveTarget(String(args.target || "").trim(), String(args.label || "").trim(), mon);
-    if (!loc.ok) {
-      result = { ok: false, error: loc.error, ms: loc.ms };
-    } else {
-      console.log(`   \x1b[36m◎ ${loc.source}\x1b[0m "${loc.label}" → (${loc.px}, ${loc.py}) in ${loc.ms}ms`);
-      result = await verifiedClickAt(
-        loc.px, loc.py, loc.rx, loc.ry, loc.rw, loc.rh,
-        loc.label, loc.source, loc.ms,
-        args.button, args.clicks, loc.monitor || mon
-      );
-    }
-  } else if (name === "point_at") {
-    const loc = await resolveTarget(String(args.target || "").trim(), String(args.label || "").trim(), mon);
-    if (!loc.ok) {
-      result = { ok: false, error: loc.error, ms: loc.ms };
-    } else {
-      console.log(`   \x1b[36m◎ ${loc.source}\x1b[0m "${loc.label}" → (${loc.px}, ${loc.py}) in ${loc.ms}ms`);
-      await callHost("highlight", { x: loc.rx, y: loc.ry, w: loc.rw, h: loc.rh });
-      const mv = await callHost("move", {
-        x: loc.px, y: loc.py, coordSpace: "pixel",
-        ghostOnly: "true", label: String(args.label || args.target || "").slice(0, 26),
-        monitor: loc.monitor || mon,
-      });
-      await captureAndShare(250, 72, mon);
-      result = { ...mv, locator: loc.source, locatorMs: loc.ms };
-    }
+    const after = await captureAndShare(1500, 76, mon, "", !inAgent);
+    result = { ...result, query: q, url, activeWindowAfter: after.activeWindow, note: "Google search loaded." };
+  } else if (name === "list_tabs") {
+    const cdp = await fetchCdpTabs();
+    result = cdp.ok ? { ok: true, port: cdp.port, tabs: cdp.tabs.slice(0, 20).map((t) => ({ title: t.title, url: t.url })) } : cdp;
+  } else if (name === "switch_tab") {
+    result = await switchTabCdpOrVisual(args.query, mon);
   } else if (name === "open_app") {
     const app = String(args.app || "");
     result = await callHost("open_app", { app });
-    const isUrl = /^https?:\/\//i.test(app.trim());
-    await captureAndShare(isUrl ? 1400 : 500, 74, mon);
+    await captureAndShare(/^https?:\/\//i.test(app.trim()) ? 1400 : 500, 74, mon, "", !inAgent);
   } else if (name === "search_files") {
     result = await callHost("search_files", { query: String(args.query || "") });
-    await captureAndShare(500, 74, mon);
-  } else if (name === "list_windows") {
-    result = await callHost("list_windows", {});
-  } else if (name === "focus_window") {
-    result = await callHost("focus_window", { query: String(args.query || "") });
-    await captureAndShare(350, 74, mon);
-  } else if (name === "close_window") {
-    result = await callHost("close_window", { query: String(args.query || "") });
-    await captureAndShare(350, 74, mon);
-  } else if (name === "minimize_window") {
-    result = await callHost("minimize_window", { query: String(args.query || "") });
-    await captureAndShare(300, 74, mon);
-  } else if (name === "maximize_window") {
-    result = await callHost("maximize_window", { query: String(args.query || "") });
-    await captureAndShare(300, 74, mon);
-  } else if (name === "quit_self") {
-    result = { ok: true, message: "Shutting down PC Pilot cleanly after saying goodbye." };
-    setTimeout(() => {
-      const waitMs = Math.max(800, Math.min(4500, audioEndAt - Date.now() + 400));
-      setTimeout(shutdown, waitMs);
-    }, 300);
-  } else if (name === "get_clipboard") {
-    result = await callHost("get_clipboard", {});
-  } else if (name === "set_clipboard") {
-    result = await callHost("set_clipboard", { text: String(args.text || "") });
-  } else if (name === "paste_text") {
-    result = await callHost("paste_text", {
-      text: String(args.text || ""),
-      pressEnter: Boolean(args.pressEnter) ? "true" : "false",
+    await captureAndShare(500, 74, mon, "", !inAgent);
+  } else if (name === "window_control") {
+    const act = String(args.action || "").toLowerCase();
+    const q = String(args.query || "");
+    if (act === "list") result = await callHost("list_windows", {});
+    else if (act === "focus") { result = await callHost("focus_window", { query: q }); await captureAndShare(300, 74, mon, "", !inAgent); }
+    else if (act === "close") { result = await callHost("close_window", { query: q }); await captureAndShare(300, 74, mon, "", !inAgent); }
+    else if (act === "minimize") { result = await callHost("minimize_window", { query: q }); await captureAndShare(250, 74, mon, "", !inAgent); }
+    else if (act === "maximize") { result = await callHost("maximize_window", { query: q }); await captureAndShare(250, 74, mon, "", !inAgent); }
+    else result = { ok: false, error: `Unknown window_control action: ${act}` };
+  } else if (name === "type_text") {
+    const text = String(args.text || "");
+    const pressEnter = Boolean(args.pressEnter) ? "true" : "false";
+    result = text.length > 60
+      ? await callHost("paste_text", { text, pressEnter })
+      : await callHost("type_text", { text, pressEnter });
+    await captureAndShare(args.pressEnter ? 500 : 220, 74, mon, "", !inAgent);
+  } else if (name === "press_key") {
+    const k = String(args.keys || "").trim();
+    if (/2xesc|double.?esc/i.test(k)) {
+      result = { ok: false, error: "2xEsc is a user hotkey. Call quit_self to exit." };
+    } else if (/^alt\+f4$/i.test(k)) {
+      result = { ok: false, error: "Refused blind Alt+F4! Use window_control(action='close', query='...') or quit_self()." };
+    } else {
+      result = await callHost("press_key", { keys: k });
+      await captureAndShare(300, 74, mon, "", !inAgent);
+    }
+  } else if (name === "scroll") {
+    const amt = Math.max(1, Math.min(15, Math.round(Number(args.amount || 5))));
+    result = await callHost("scroll", {
+      x: Number(args.x ?? 500), y: Number(args.y ?? 500),
+      direction: String(args.direction || "down"),
+      amount: amt,
+      coordSpace: "norm1000",
+      monitor: mon,
     });
-    await captureAndShare(args.pressEnter ? 500 : 250, 74, mon);
+    await captureAndShare(220, 74, mon, "", !inAgent);
+  } else if (name === "clipboard") {
+    const act = String(args.action || "get").toLowerCase();
+    result = act === "set" ? await callHost("set_clipboard", { text: String(args.text || "") }) : await callHost("get_clipboard", {});
   } else if (name === "system_control") {
-    result = await callHost("system_control", { action: String(args.action || "") });
+    const act = String(args.action || "").toLowerCase();
+    if (act === "lock_pc") {
+      hud("Confirm", "Click Confirm on HUD to lock PC");
+      const gate = await callHost("confirm_action", { title: "Lock PC", detail: "PC Pilot wants to lock your Windows session.", timeoutSecs: 15 }, 20000);
+      if (!gate.ok || !gate.approved) {
+        result = { ok: false, error: `Lock PC cancelled (${gate.reason || "denied"}).` };
+      } else {
+        result = await callHost("system_control", { action: act });
+      }
+    } else {
+      result = await callHost("system_control", { action: act });
+    }
+  } else if (name === "system_info") {
+    const [info, mons] = await Promise.all([callHost("system_info", {}), callHost("list_monitors", {})]);
+    result = { ...info, monitors: mons.monitors || [], sessionCostUsd: Number(sessionCostUsd.toFixed(4)), logFile: logPath };
   } else if (name === "save_screenshot") {
     result = await callHost("save_screenshot", { monitor: mon });
-  } else if (name === "system_info") {
-    result = await callHost("system_info", {});
   } else if (name === "set_timer") {
     const secs = Math.max(1, Math.min(3600, Number(args.seconds || 60)));
     const label = String(args.label || "Timer");
@@ -1008,56 +1106,22 @@ async function executeTool(call, inBatch = false) {
       sendWs({ realtimeInput: { text: `[System alert: The user's ${secs}-second timer labeled "${label}" just finished! Speak a brief friendly alert now.]` } });
     }, secs * 1000);
     result = { ok: true, seconds: secs, label };
-  } else if (name === "click") {
-    result = await callHost("click", {
-      x: Number(args.x), y: Number(args.y),
-      button: String(args.button || "left"),
-      clicks: Number(args.clicks || 1),
-      coordSpace: "norm1000",
-      monitor: mon,
-    });
-    await captureAndShare(350, 74, mon);
-  } else if (name === "type_text") {
-    result = await callHost("type_text", {
-      text: String(args.text || ""),
-      pressEnter: Boolean(args.pressEnter) ? "true" : "false",
-    });
-    await captureAndShare(args.pressEnter ? 500 : 250, 74, mon);
-  } else if (name === "press_key") {
-    const k = String(args.keys || "").trim();
-    if (/2xesc|double.?esc/i.test(k)) {
-      result = { ok: false, error: "2xEsc is a user hotkey. To close PC Pilot call quit_self; to close an app call close_window." };
-    } else if (/^alt\+f4$/i.test(k)) {
-      result = { ok: false, error: "Refused blind Alt+F4 to avoid closing the wrong app! Use close_window(query) for a specific app, or quit_self() to close PC Pilot." };
-    } else {
-      result = await callHost("press_key", { keys: k });
-      await captureAndShare(350, 74, mon);
-    }
-  } else if (name === "scroll") {
-    result = await callHost("scroll", {
-      x: Number(args.x ?? 500), y: Number(args.y ?? 500),
-      direction: String(args.direction || "down"),
-      amount: Number(args.amount || 5),
-      coordSpace: "norm1000",
-      monitor: mon,
-    });
-    await captureAndShare(250, 74, mon);
-  } else if (name === "drag") {
-    result = await callHost("drag", {
-      x1: Number(args.x1), y1: Number(args.y1),
-      x2: Number(args.x2), y2: Number(args.y2),
-      coordSpace: "norm1000",
-      monitor: mon,
-    });
-    await captureAndShare(300, 74, mon);
   } else if (name === "wait") {
     result = await callHost("wait", { ms: Number(args.ms || 500) });
-    await captureAndShare(0, 74, mon);
+    await captureAndShare(0, 74, mon, "", !inAgent);
+  } else if (name === "quit_self") {
+    result = { ok: true, message: "Shutting down PC Pilot cleanly after saying goodbye." };
+    setTimeout(() => {
+      const waitMs = Math.max(800, Math.min(4500, audioEndAt - Date.now() + 400));
+      setTimeout(shutdown, waitMs);
+    }, 300);
   } else {
     result = { ok: false, error: `Unknown tool: ${name}` };
   }
 
-  if (!inBatch) {
+  logEvent("tool", { name, args, ok: Boolean(result.ok), ms: Date.now() - t0, locator: result.locator, verified: result.verified, diff: result.diff, error: result.error });
+
+  if (!inAgent) {
     const hint = recordAction(name, args, result);
     if (hint) result.loopWarning = hint;
     console.log(`   \x1b[${result.ok ? "32m✓" : "31m✗"}\x1b[0m ${JSON.stringify(result).slice(0, 260)}`);
@@ -1096,17 +1160,21 @@ function connectGemini(isReconnect = false) {
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
 
+    if (msg.usageMetadata) addUsage(msg.usageMetadata, true);
+
     if (msg.setupComplete) {
       wsReady = true;
+      readyAt = Date.now();
       hud("Listening", "Speak anytime • F7 live • F8 echo • F9 mute");
       console.log(
-        `\x1b[36m● PC Pilot v1.2.0 online:\x1b[0m ${MODEL} (${VOICE}) | Live Vision: ${liveVision ? "ON" : "OFF"} (F7) | Ghost: ${ghostCursor ? "ON" : "OFF"} | SoM + OCR + Multi-Monitor`
+        `\x1b[36m● PC Pilot v${VERSION} online:\x1b[0m ${MODEL} (${VOICE}) | Agent Mode + Warm OCR + Failover + Confirm Gates`
       );
+      if (logPath) console.log(`\x1b[90m  Session log: ${logPath}\x1b[0m`);
       await captureAndShare(0, 72);
       startVisionWatchdog();
       if (isReconnect && recentActions.length) {
         const recap = recentActions.map((a) => `${a.name}(${a.ok ? "ok" : "fail"})`).join(", ");
-        sendWs({ realtimeInput: { text: `[System: Session reconnected seamlessly. Recent actions: ${recap}. Wait quietly for the user's next command.]` } });
+        sendWs({ realtimeInput: { text: `[System: Session reconnected. Recent actions: ${recap}. Wait quietly.]` } });
       }
       return;
     }
@@ -1134,6 +1202,7 @@ function connectGemini(isReconnect = false) {
       sendHost({ op: "clear_audio" });
       audioEndAt = 0;
       isSpeaking = false;
+      if (activeTaskAbort) { activeTaskAbort.abort(); console.log("\x1b[33m■ Agent task interrupted by voice\x1b[0m"); }
       if (modelBuf.trim()) {
         printModelLine(modelBuf, " \x1b[90m(interrupted)\x1b[0m");
         modelBuf = "";
@@ -1144,11 +1213,15 @@ function connectGemini(isReconnect = false) {
     if (sc.inputTranscription?.text) {
       userBuf += sc.inputTranscription.text;
       hud("Listening", `You: ${userBuf.trim()}`);
+      if (activeTaskAbort && /\b(stop|cancel|abort|halt)\b/i.test(userBuf)) {
+        activeTaskAbort.abort();
+      }
     }
 
     if (sc.outputTranscription?.text) {
       if (userBuf.trim()) {
         console.log(`\x1b[36mYou:\x1b[0m ${userBuf.trim()}`);
+        logEvent("user_speech", { text: userBuf.trim() });
         userBuf = "";
       }
       modelBuf += sc.outputTranscription.text;
@@ -1158,6 +1231,7 @@ function connectGemini(isReconnect = false) {
     if (sc.modelTurn?.parts) {
       if (userBuf.trim()) {
         console.log(`\x1b[36mYou:\x1b[0m ${userBuf.trim()}`);
+        logEvent("user_speech", { text: userBuf.trim() });
         userBuf = "";
       }
       for (const p of sc.modelTurn.parts) {
@@ -1185,6 +1259,7 @@ function connectGemini(isReconnect = false) {
     if (sc.turnComplete) {
       if (userBuf.trim()) {
         console.log(`\x1b[36mYou:\x1b[0m ${userBuf.trim()}`);
+        logEvent("user_speech", { text: userBuf.trim() });
         userBuf = "";
       }
       if (modelBuf.trim()) {
@@ -1219,18 +1294,22 @@ hostRl.on("line", (line) => {
     screenInfo = { width: msg.width, height: msg.height, monitors: mons };
     sendHost({ op: "ghost_config", enabled: ghostCursor ? "true" : "false" });
     console.log(
-      `\x1b[90mHost ready: v${msg.version || "1.2.0"} | ${msg.width}×${msg.height} (${mons.length || 1} monitor${mons.length === 1 ? "" : "s"}) | Mic: ${msg.mic ? "OK" : "MISSING"} | Speaker: ${msg.spk ? "OK" : "MISSING"} | Indexed apps: ${msg.indexedApps} | Echo: ON (F8) | Live vision: ${liveVision ? "ON" : "OFF"} (F7)\x1b[0m`
+      `\x1b[90mHost ready: v${msg.version || VERSION} | ${msg.width}×${msg.height} (${mons.length || 1} monitor${mons.length === 1 ? "" : "s"}) | Mic: ${msg.mic ? "OK" : "MISSING"} | Speaker: ${msg.spk ? "OK" : "MISSING"} | Indexed apps: ${msg.indexedApps} | Echo: ON (F8) | Live vision: ${liveVision ? "ON" : "OFF"} (F7)\x1b[0m`
     );
+    logEvent("host_ready", { version: msg.version, width: msg.width, height: msg.height, monitors: mons.length, apps: msg.indexedApps });
     if (!msg.mic) console.log("\x1b[31mWarning: microphone failed to open!\x1b[0m");
     connectGemini(false);
   } else if (msg.type === "audio") {
     const now = Date.now();
+    const peak = msg.peak || 0;
     if (now - lastLevelAt > 50) {
       lastLevelAt = now;
-      sendHost({ op: "level", source: "mic", value: Math.min(1, (msg.peak || 0) / 14000) });
+      sendHost({ op: "level", source: "mic", value: Math.min(1, peak / 14000) });
     }
     if (!wsReady || isMuted) return;
-    if (echoGuard && now < audioEndAt + 250 && (msg.peak || 0) < 9500) return;
+    // 600ms startup mic warmup prevents fan/click hallucinations (like "caíste")
+    if (now - readyAt < 600) return;
+    if (echoGuard && now < audioEndAt + 250 && peak < 9500) return;
     sendWs({ realtimeInput: { audio: { mimeType: "audio/pcm;rate=16000", data: msg.data } } });
   } else if (msg.type === "reply") {
     const fn = pending.get(msg.id);
@@ -1240,9 +1319,10 @@ hostRl.on("line", (line) => {
     }
   } else if (msg.type === "hotkey") {
     if (msg.name === "double_esc") {
-      console.log("\x1b[31m■ Stopped audio (double-Esc)\x1b[0m");
+      console.log("\x1b[31m■ Stopped (double-Esc)\x1b[0m");
       isSpeaking = false;
       audioEndAt = 0;
+      if (activeTaskAbort) activeTaskAbort.abort();
       sendHost({ op: "clear_audio" });
       hud("Paused", "Stopped (2×Esc) — speak to continue");
     } else if (msg.name === "toggle_mute") {
@@ -1274,6 +1354,7 @@ cli.on("line", async (line) => {
   }
   await captureAndShare(0, 74);
   console.log(`\x1b[36mYou (typed):\x1b[0m ${txt}`);
+  logEvent("user_typed", { text: txt });
   sendWs({ realtimeInput: { text: txt } });
 });
 
@@ -1281,7 +1362,10 @@ function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   if (visionTimer) clearInterval(visionTimer);
-  console.log("\x1b[90mShutting down PC Pilot v1.2.0...\x1b[0m");
+  if (activeTaskAbort) activeTaskAbort.abort();
+  logEvent("shutdown", { sessionCostUsd: Number(sessionCostUsd.toFixed(4)), totalInputTokens, totalOutputTokens });
+  try { logStream?.end(); } catch {}
+  console.log(`\x1b[90mShutting down PC Pilot v${VERSION} (est. session cost: $${sessionCostUsd.toFixed(4)})...\x1b[0m`);
   try { ws?.close(); } catch {}
   try { sendHost({ op: "quit" }); } catch {}
   setTimeout(() => process.exit(0), 250);
@@ -1292,6 +1376,7 @@ host.on("exit", () => {
   if (!shuttingDown) {
     shuttingDown = true;
     if (visionTimer) clearInterval(visionTimer);
+    try { logStream?.end(); } catch {}
     process.exit(0);
   }
 });

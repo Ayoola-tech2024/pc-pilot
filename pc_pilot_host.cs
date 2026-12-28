@@ -509,6 +509,15 @@ namespace PcPilotHost
             }
         }
 
+        private string _costText = "";
+
+        public void SetCost(string costText)
+        {
+            if (InvokeRequired) { try { BeginInvoke((Action)(() => SetCost(costText))); } catch { } return; }
+            _costText = costText ?? "";
+            Invalidate();
+        }
+
         public void SetStatus(string state, string text)
         {
             if (InvokeRequired) { try { BeginInvoke((Action)(() => SetStatus(state, text))); } catch { } return; }
@@ -548,7 +557,8 @@ namespace PcPilotHost
             using (var bState = new SolidBrush(Color.FromArgb(226, 232, 240)))
             using (var bText = new SolidBrush(Color.FromArgb(148, 163, 184)))
             {
-                g.DrawString("PC Pilot v1.2  •  " + _state, fState, bState, 46, 9);
+                string hdr = "PC Pilot v1.3  •  " + _state + (string.IsNullOrEmpty(_costText) ? "" : "  " + _costText);
+                g.DrawString(hdr, fState, bState, 46, 9);
                 string disp = _text.Length > 38 ? _text.Substring(0, 35) + "..." : _text;
                 g.DrawString(disp, fText, bText, 46, 28);
             }
@@ -585,6 +595,245 @@ namespace PcPilotHost
             using (var sb = new SolidBrush(sBg)) g.FillEllipse(sb, sr);
             using (var sq = new SolidBrush(Color.FromArgb(241, 245, 249)))
                 g.FillRectangle(sq, sr.X + 9, sr.Y + 9, 8, 8);
+        }
+    }
+
+    class ConfirmCardForm : Form
+    {
+        public bool Approved { get; private set; }
+        public string Reason { get; private set; }
+        private int _secsLeft;
+        private readonly Label _countdownLbl;
+        private readonly System.Windows.Forms.Timer _timer;
+
+        public ConfirmCardForm(string title, string detail, int timeoutSecs, Rectangle dockMonitor)
+        {
+            Approved = false;
+            Reason = "cancelled";
+            _secsLeft = Math.Max(5, Math.Min(60, timeoutSecs));
+
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            TopMost = true;
+            StartPosition = FormStartPosition.Manual;
+            Size = new System.Drawing.Size(390, 148);
+            Location = new System.Drawing.Point(dockMonitor.Right - Width - 22, dockMonitor.Top + 82);
+            BackColor = Color.FromArgb(15, 23, 42);
+            ForeColor = Color.FromArgb(241, 245, 249);
+            DoubleBuffered = true;
+            Opacity = 0.97;
+
+            var hdr = new Label
+            {
+                Text = "Confirm Action  •  " + (string.IsNullOrEmpty(title) ? "Safety Gate" : title),
+                Font = new Font("Segoe UI", 10f, FontStyle.Bold),
+                ForeColor = Color.FromArgb(251, 191, 36),
+                Location = new System.Drawing.Point(16, 12),
+                Size = new System.Drawing.Size(358, 22)
+            };
+            Controls.Add(hdr);
+
+            var desc = new Label
+            {
+                Text = string.IsNullOrEmpty(detail) ? "Approve this action?" : detail,
+                Font = new Font("Segoe UI", 9f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(203, 213, 225),
+                Location = new System.Drawing.Point(16, 38),
+                Size = new System.Drawing.Size(358, 42)
+            };
+            Controls.Add(desc);
+
+            _countdownLbl = new Label
+            {
+                Text = "Auto-cancel in " + _secsLeft + "s (click only)",
+                Font = new Font("Segoe UI", 8f, FontStyle.Regular),
+                ForeColor = Color.FromArgb(148, 163, 184),
+                Location = new System.Drawing.Point(16, 82),
+                Size = new System.Drawing.Size(358, 18)
+            };
+            Controls.Add(_countdownLbl);
+
+            var btnConfirm = new Button
+            {
+                Text = "Confirm",
+                Location = new System.Drawing.Point(16, 104),
+                Size = new System.Drawing.Size(172, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(16, 185, 129),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            btnConfirm.FlatAppearance.BorderSize = 0;
+            btnConfirm.Click += (s, e) => { Approved = true; Reason = "user_confirmed"; Close(); };
+            Controls.Add(btnConfirm);
+
+            var btnCancel = new Button
+            {
+                Text = "Cancel",
+                Location = new System.Drawing.Point(202, 104),
+                Size = new System.Drawing.Size(172, 32),
+                FlatStyle = FlatStyle.Flat,
+                BackColor = Color.FromArgb(239, 68, 68),
+                ForeColor = Color.White,
+                Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                Cursor = Cursors.Hand
+            };
+            btnCancel.FlatAppearance.BorderSize = 0;
+            btnCancel.Click += (s, e) => { Approved = false; Reason = "user_cancelled"; Close(); };
+            Controls.Add(btnCancel);
+
+            _timer = new System.Windows.Forms.Timer { Interval = 1000 };
+            _timer.Tick += (s, e) =>
+            {
+                _secsLeft--;
+                if (_secsLeft <= 0)
+                {
+                    _timer.Stop();
+                    Approved = false;
+                    Reason = "timeout";
+                    Close();
+                }
+                else
+                {
+                    _countdownLbl.Text = "Auto-cancel in " + _secsLeft + "s (click only)";
+                }
+            };
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            int ex = Win32.GetWindowLong(Handle, Win32.GWL_EXSTYLE);
+            Win32.SetWindowLong(Handle, Win32.GWL_EXSTYLE, ex | Win32.WS_EX_TOPMOST | Win32.WS_EX_TOOLWINDOW);
+            try { Win32.SetWindowDisplayAffinity(Handle, Win32.WDA_EXCLUDEFROMCAPTURE); } catch { }
+            _timer.Start();
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            using (var pen = new Pen(Color.FromArgb(251, 191, 36), 1.5f))
+                e.Graphics.DrawRectangle(pen, 1, 1, Width - 3, Height - 3);
+        }
+
+        protected override void OnFormClosed(FormClosedEventArgs e)
+        {
+            _timer.Stop();
+            base.OnFormClosed(e);
+        }
+    }
+
+    class WarmOcrWorker
+    {
+        private Process _proc;
+        private readonly object _lock = new object();
+
+        public void Prewarm()
+        {
+            ThreadPool.QueueUserWorkItem(_ => { lock (_lock) { EnsureStarted(); } });
+        }
+
+        private bool EnsureStarted()
+        {
+            if (_proc != null && !_proc.HasExited) return true;
+            Stop();
+            try
+            {
+                string psScript =
+                    "$ErrorActionPreference='Stop';" +
+                    "Add-Type -AssemblyName System.Runtime.WindowsRuntime;" +
+                    "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]|Out-Null;" +
+                    "[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]|Out-Null;" +
+                    "[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]|Out-Null;" +
+                    "$asTask=([System.WindowsRuntimeSystemExtensions].GetMethods()|?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];" +
+                    "function Aw($op,$t){$task=$asTask.MakeGenericMethod($t).Invoke($null,@($op));$task.Wait();$task.Result}" +
+                    "$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages();" +
+                    "[Console]::Out.WriteLine('READY');" +
+                    "[Console]::Out.Flush();" +
+                    "while($null -ne ($line=[Console]::In.ReadLine())){" +
+                    "  $p=$line.Trim(); if($p -eq 'EXIT'){break}; if([string]::IsNullOrEmpty($p)){continue};" +
+                    "  try{" +
+                    "    if($null -eq $eng){throw 'OCR engine unavailable'};" +
+                    "    $f=Aw ([Windows.Storage.StorageFile]::GetFileFromPathAsync($p)) ([Windows.Storage.StorageFile]);" +
+                    "    $st=Aw ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]);" +
+                    "    try{" +
+                    "      $dec=Aw ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($st)) ([Windows.Graphics.Imaging.BitmapDecoder]);" +
+                    "      $bmp=Aw ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]);" +
+                    "      try{" +
+                    "        $res=Aw ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]);" +
+                    "        $lines=@();" +
+                    "        foreach($l in $res.Lines){" +
+                    "          $words=@();" +
+                    "          foreach($w in $l.Words){$r=$w.BoundingRect;$words+=@{text=$w.Text;x=[int][Math]::Round($r.X);y=[int][Math]::Round($r.Y);w=[int][Math]::Round($r.Width);h=[int][Math]::Round($r.Height)}};" +
+                    "          $lines+=@{text=$l.Text;words=@($words)}" +
+                    "        };" +
+                    "        [Console]::Out.WriteLine((@{ok=$true;text=$res.Text;lines=@($lines)}|ConvertTo-Json -Depth 6 -Compress));" +
+                    "      }finally{if($bmp){$bmp.Dispose()}}" +
+                    "    }finally{if($st){$st.Dispose()}}" +
+                    "  }catch{" +
+                    "    [Console]::Out.WriteLine((@{ok=$false;error=$_.Exception.Message}|ConvertTo-Json -Compress));" +
+                    "  }" +
+                    "  [Console]::Out.Flush();" +
+                    "}";
+                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
+                var psi = new ProcessStartInfo
+                {
+                    FileName = "powershell.exe",
+                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardInput = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                    StandardOutputEncoding = Encoding.UTF8
+                };
+                _proc = Process.Start(psi);
+                if (_proc == null) return false;
+                _proc.BeginErrorReadLine();
+                string ready = _proc.StandardOutput.ReadLine();
+                return ready == "READY";
+            }
+            catch
+            {
+                Stop();
+                return false;
+            }
+        }
+
+        public string RecognizeJson(string pngPath)
+        {
+            lock (_lock)
+            {
+                if (!EnsureStarted()) return null;
+                try
+                {
+                    _proc.StandardInput.WriteLine(pngPath);
+                    _proc.StandardInput.Flush();
+                    string line = _proc.StandardOutput.ReadLine();
+                    if (line == null) { Stop(); return null; }
+                    return line;
+                }
+                catch
+                {
+                    Stop();
+                    return null;
+                }
+            }
+        }
+
+        public void Stop()
+        {
+            try
+            {
+                if (_proc != null && !_proc.HasExited)
+                {
+                    try { _proc.StandardInput.WriteLine("EXIT"); _proc.StandardInput.Flush(); } catch { }
+                    if (!_proc.WaitForExit(500)) _proc.Kill();
+                }
+            }
+            catch { }
+            _proc = null;
         }
     }
 
@@ -1097,6 +1346,11 @@ namespace PcPilotHost
         private static bool _ghostCursorEnabled = true;
         private static readonly List<Form> _annotations = new List<Form>();
         private static GhostCursorForm _activeGhost = null;
+        private static readonly WarmOcrWorker _ocrWorker = new WarmOcrWorker();
+        private static readonly HashSet<string> _protectedProcs = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "1password", "bitwarden", "keepass", "keepassxc", "lastpass", "dashlane", "enpass", "roboform"
+        };
         private static readonly JavaScriptSerializer _json = new JavaScriptSerializer { MaxJsonLength = int.MaxValue };
         private static readonly List<KeyValuePair<string, string>> _startApps = new List<KeyValuePair<string, string>>();
         private static int _selfPid = Process.GetCurrentProcess().Id;
@@ -1174,7 +1428,7 @@ namespace PcPilotHost
 
             Out.Emit(new Dictionary<string, object> {
                 { "type", "ready" },
-                { "version", "1.2.0" },
+                { "version", "1.3.0" },
                 { "mic", micOk }, { "spk", spkOk },
                 { "width", primary.Width },
                 { "height", primary.Height },
@@ -1183,9 +1437,11 @@ namespace PcPilotHost
                 { "indexedApps", _startApps.Count }
             });
 
+            _ocrWorker.Prewarm();
             new Thread(StdinLoop) { IsBackground = true }.Start();
             System.Windows.Forms.Application.Run(_hud);
 
+            _ocrWorker.Stop();
             _mic.Stop();
             _spk.Stop();
             if (_hook != IntPtr.Zero) Win32.UnhookWindowsHookEx(_hook);
@@ -1296,7 +1552,9 @@ namespace PcPilotHost
                         _hud.SetMuted(m);
                         return;
                     }
-                    case "quit": ClearAnnotations(); _hud.BeginInvoke((Action)(() => _hud.Close())); return;
+                    case "quit": ClearAnnotations(); _ocrWorker.Stop(); _hud.BeginInvoke((Action)(() => _hud.Close())); return;
+                    case "hud_cost": _hud.SetCost(GetStr(cmd, "text", "")); return;
+                    case "confirm_action": Reply(id, ConfirmAction(GetStr(cmd, "title", "Confirm"), GetStr(cmd, "detail", ""), GetInt(cmd, "timeoutSecs", 15))); return;
                     case "list_monitors": Reply(id, GetMonitorList()); return;
                     case "capture":
                     {
@@ -1417,17 +1675,17 @@ namespace PcPilotHost
                         SmoothMove(p2.X, p2.Y, 320, "", Color.FromArgb(168, 85, 247));
                         Thread.Sleep(40);
                         Win32.mouse_event(Win32.MOUSEEVENTF_LEFTUP, 0, 0, 0, UIntPtr.Zero);
-                        Reply(id, new Dictionary<string, object> { { "ok", true } });
+                        Reply(id, new Dictionary<string, object> { { "ok", true }, { "x1", p1.X }, { "y1", p1.Y }, { "x2", p2.X }, { "y2", p2.Y } });
                         return;
                     }
                     case "scroll":
                     {
                         var pt = ToScreen(GetDbl(cmd, "x", 500), GetDbl(cmd, "y", 500), GetStr(cmd, "coordSpace", "norm1000"), GetStr(cmd, "monitor", "active"));
                         Win32.SetCursorPos(pt.X, pt.Y);
-                        int amount = GetInt(cmd, "amount", 5);
+                        int amount = Math.Max(1, Math.Min(15, GetInt(cmd, "amount", 5)));
                         string dir = GetStr(cmd, "direction", "down").ToLowerInvariant();
                         Win32.mouse_event(Win32.MOUSEEVENTF_WHEEL, 0, 0, (dir == "up" ? 1 : -1) * amount * 120, UIntPtr.Zero);
-                        Reply(id, new Dictionary<string, object> { { "ok", true } });
+                        Reply(id, new Dictionary<string, object> { { "ok", true }, { "amount", amount }, { "direction", dir } });
                         return;
                     }
                     case "type_text":
@@ -1709,8 +1967,54 @@ namespace PcPilotHost
             }
         }
 
+        private static string CheckProtectedSurface()
+        {
+            try
+            {
+                var info = GetActiveWindowInfo();
+                string proc = (info["process"] ?? "").ToString().Trim();
+                if (_protectedProcs.Contains(proc)) return "Protected password manager active (" + proc + ")";
+                var focused = AutomationElement.FocusedElement;
+                if (focused != null && focused.Current.IsPassword) return "Password input field focused";
+            }
+            catch { }
+            return null;
+        }
+
+        private static Dictionary<string, object> ConfirmAction(string title, string detail, int timeoutSecs)
+        {
+            bool approved = false;
+            string reason = "cancelled";
+            var done = new ManualResetEventSlim(false);
+            Rectangle mon = ResolveMonitor("active");
+            try
+            {
+                _hud.BeginInvoke((Action)(() =>
+                {
+                    try
+                    {
+                        using (var card = new ConfirmCardForm(title, detail, timeoutSecs, mon))
+                        {
+                            card.ShowDialog();
+                            approved = card.Approved;
+                            reason = card.Reason;
+                        }
+                    }
+                    catch (Exception ex) { reason = "error:" + ex.Message; }
+                    finally { done.Set(); }
+                }));
+                done.Wait(Math.Max(6, timeoutSecs + 3) * 1000);
+            }
+            catch (Exception ex) { reason = "error:" + ex.Message; }
+            return new Dictionary<string, object> { { "ok", true }, { "approved", approved }, { "reason", reason } };
+        }
+
         private static Dictionary<string, object> CaptureRegion(int rx, int ry, int rw, int rh, int maxWidth, int quality, string diffRef)
         {
+            string prot = CheckProtectedSurface();
+            if (prot != null)
+                return new Dictionary<string, object> { { "ok", false }, { "blocked", "protected_surface" }, { "error", prot } };
+
             Rectangle vb = GetVirtualBounds();
             if (rw <= 0 || rh <= 0)
             {
@@ -1765,10 +2069,13 @@ namespace PcPilotHost
                     using (var ms = new MemoryStream())
                     {
                         target.Save(ms, jpg, ep);
+                        Screen scr = Screen.FromPoint(new System.Drawing.Point(rx + rw / 2, ry + rh / 2));
+                        Rectangle wa = scr.WorkingArea;
                         var res = new Dictionary<string, object> {
                             { "ok", true }, { "data", Convert.ToBase64String(ms.ToArray()) },
                             { "width", tw }, { "height", th },
                             { "regionX", rx }, { "regionY", ry }, { "regionW", rw }, { "regionH", rh },
+                            { "workX", wa.X }, { "workY", wa.Y }, { "workW", wa.Width }, { "workH", wa.Height },
                             { "screenWidth", rw }, { "screenHeight", rh },
                             { "activeWindow", winTitle }, { "activeProcess", info["process"] }
                         };
@@ -1900,6 +2207,10 @@ namespace PcPilotHost
             string tmpPng = Path.Combine(Path.GetTempPath(), "pcpilot_ocr_" + Guid.NewGuid().ToString("N") + ".png");
             try
             {
+                string prot = CheckProtectedSurface();
+                if (prot != null)
+                    return new Dictionary<string, object> { { "ok", false }, { "blocked", "protected_surface" }, { "error", prot } };
+
                 using (var bmp = new Bitmap(rw, rh, PixelFormat.Format24bppRgb))
                 {
                     using (var g = Graphics.FromImage(bmp))
@@ -1907,112 +2218,98 @@ namespace PcPilotHost
                     bmp.Save(tmpPng, ImageFormat.Png);
                 }
 
-                // Embedded zero-dependency Windows 10/11 WinRT OCR script
-                string escPath = tmpPng.Replace("'", "''");
-                string psScript =
-                    "$ErrorActionPreference='Stop';" +
-                    "Add-Type -AssemblyName System.Runtime.WindowsRuntime;" +
-                    "[Windows.Storage.StorageFile,Windows.Storage,ContentType=WindowsRuntime]|Out-Null;" +
-                    "[Windows.Graphics.Imaging.BitmapDecoder,Windows.Graphics.Imaging,ContentType=WindowsRuntime]|Out-Null;" +
-                    "[Windows.Media.Ocr.OcrEngine,Windows.Foundation,ContentType=WindowsRuntime]|Out-Null;" +
-                    "$asTask=([System.WindowsRuntimeSystemExtensions].GetMethods()|?{$_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'})[0];" +
-                    "function Aw($op,$t){$task=$asTask.MakeGenericMethod($t).Invoke($null,@($op));$task.Wait();$task.Result}" +
-                    "$f=Aw ([Windows.Storage.StorageFile]::GetFileFromPathAsync('" + escPath + "')) ([Windows.Storage.StorageFile]);" +
-                    "$st=Aw ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream]);" +
-                    "try{" +
-                    "$dec=Aw ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($st)) ([Windows.Graphics.Imaging.BitmapDecoder]);" +
-                    "$bmp=Aw ($dec.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap]);" +
-                    "try{" +
-                    "$eng=[Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages();" +
-                    "if($null -eq $eng){throw 'Windows OCR engine unavailable (install a display language pack).'};" +
-                    "$res=Aw ($eng.RecognizeAsync($bmp)) ([Windows.Media.Ocr.OcrResult]);" +
-                    "$lines=@();" +
-                    "foreach($l in $res.Lines){" +
-                    "  $words=@();" +
-                    "  foreach($w in $l.Words){" +
-                    "    $r=$w.BoundingRect;" +
-                    "    $words+=@{text=$w.Text;x=[int][Math]::Round($r.X);y=[int][Math]::Round($r.Y);w=[int][Math]::Round($r.Width);h=[int][Math]::Round($r.Height)}" +
-                    "  };" +
-                    "  $lines+=@{text=$l.Text;words=@($words)}" +
-                    "};" +
-                    "@{ok=$true;text=$res.Text;lines=@($lines)}|ConvertTo-Json -Depth 6 -Compress" +
-                    "}finally{if($bmp){$bmp.Dispose()}}" +
-                    "}finally{if($st){$st.Dispose()}}";
+                string stdout = _ocrWorker.RecognizeJson(tmpPng);
+                if (string.IsNullOrWhiteSpace(stdout))
+                    return new Dictionary<string, object> { { "ok", false }, { "error", "Warm OCR worker returned empty output" } };
 
-                string encoded = Convert.ToBase64String(Encoding.Unicode.GetBytes(psScript));
-                var psi = new ProcessStartInfo
-                {
-                    FileName = "powershell.exe",
-                    Arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + encoded,
-                    UseShellExecute = false,
-                    CreateNoWindow = true,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    StandardOutputEncoding = Encoding.UTF8
-                };
-                using (var p = Process.Start(psi))
-                {
-                    var errBuf = new StringBuilder();
-                    p.ErrorDataReceived += (s, ea) => { if (ea.Data != null) lock (errBuf) { errBuf.AppendLine(ea.Data); } };
-                    p.BeginErrorReadLine();
-                    string stdout = p.StandardOutput.ReadToEnd();
-                    if (!p.WaitForExit(12000))
-                    {
-                        try { p.Kill(); } catch { }
-                        return new Dictionary<string, object> { { "ok", false }, { "error", "OCR timed out" } };
-                    }
-                    string stderr;
-                    lock (errBuf) { stderr = errBuf.ToString(); }
-                    if (string.IsNullOrWhiteSpace(stdout))
-                        return new Dictionary<string, object> { { "ok", false }, { "error", string.IsNullOrWhiteSpace(stderr) ? "OCR failed" : stderr.Trim() } };
+                var parsed = _json.Deserialize<Dictionary<string, object>>(stdout.Trim());
+                if (parsed.ContainsKey("ok") && !Convert.ToBoolean(parsed["ok"]))
+                    return new Dictionary<string, object> { { "ok", false }, { "error", parsed.ContainsKey("error") ? parsed["error"] : "OCR failed" } };
 
-                    var parsed = _json.Deserialize<Dictionary<string, object>>(stdout.Trim());
-                    string qLow = (query ?? "").Trim().ToLowerInvariant();
-                    var matches = new List<Dictionary<string, object>>();
-                    var linesObj = parsed.ContainsKey("lines") ? parsed["lines"] as System.Collections.ArrayList : null;
-                    if (linesObj != null)
+                string qLow = (query ?? "").Trim().ToLowerInvariant();
+                string[] qTokens = qLow.Split(new[] { ' ', '\t' }, StringSplitOptions.RemoveEmptyEntries);
+                var matches = new List<Dictionary<string, object>>();
+                var linesObj = parsed.ContainsKey("lines") ? parsed["lines"] as System.Collections.ArrayList : null;
+                if (linesObj != null)
+                {
+                    foreach (var lObj in linesObj)
                     {
-                        foreach (var lObj in linesObj)
+                        var lineDict = lObj as Dictionary<string, object>;
+                        if (lineDict == null) continue;
+                        string lineText = lineDict.ContainsKey("text") && lineDict["text"] != null ? lineDict["text"].ToString() : "";
+                        var wordsObj = lineDict.ContainsKey("words") ? lineDict["words"] as System.Collections.ArrayList : null;
+                        if (wordsObj == null) continue;
+                        var wordList = new List<Dictionary<string, object>>();
+                        int lx1 = int.MaxValue, ly1 = int.MaxValue, lx2 = int.MinValue, ly2 = int.MinValue;
+                        foreach (var wObj in wordsObj)
                         {
-                            var lineDict = lObj as Dictionary<string, object>;
-                            if (lineDict == null) continue;
-                            string lineText = lineDict.ContainsKey("text") && lineDict["text"] != null ? lineDict["text"].ToString() : "";
-                            var wordsObj = lineDict.ContainsKey("words") ? lineDict["words"] as System.Collections.ArrayList : null;
-                            if (wordsObj == null) continue;
-                            int lx1 = int.MaxValue, ly1 = int.MaxValue, lx2 = int.MinValue, ly2 = int.MinValue;
-                            foreach (var wObj in wordsObj)
-                            {
-                                var wd = wObj as Dictionary<string, object>;
-                                if (wd == null) continue;
-                                int wx = Convert.ToInt32(wd["x"]) + rx;
-                                int wy = Convert.ToInt32(wd["y"]) + ry;
-                                int ww = Convert.ToInt32(wd["w"]);
-                                int wh = Convert.ToInt32(wd["h"]);
-                                wd["x"] = wx; wd["y"] = wy; wd["cx"] = wx + ww / 2; wd["cy"] = wy + wh / 2;
-                                if (wx < lx1) lx1 = wx; if (wy < ly1) ly1 = wy;
-                                if (wx + ww > lx2) lx2 = wx + ww; if (wy + wh > ly2) ly2 = wy + wh;
-                                if (qLow.Length > 0 && wd["text"].ToString().ToLowerInvariant().Contains(qLow))
-                                    matches.Add(new Dictionary<string, object> {
-                                        { "text", wd["text"] }, { "x", wx }, { "y", wy }, { "w", ww }, { "h", wh },
-                                        { "cx", wx + ww / 2 }, { "cy", wy + wh / 2 }, { "line", lineText }
-                                    });
-                            }
-                            if (qLow.Length > 0 && lineText.ToLowerInvariant().Contains(qLow) && lx2 > lx1 && ly2 > ly1)
+                            var wd = wObj as Dictionary<string, object>;
+                            if (wd == null) continue;
+                            int wx = Convert.ToInt32(wd["x"]) + rx;
+                            int wy = Convert.ToInt32(wd["y"]) + ry;
+                            int ww = Convert.ToInt32(wd["w"]);
+                            int wh = Convert.ToInt32(wd["h"]);
+                            wd["x"] = wx; wd["y"] = wy; wd["w"] = ww; wd["h"] = wh;
+                            wd["cx"] = wx + ww / 2; wd["cy"] = wy + wh / 2;
+                            wordList.Add(wd);
+                            if (wx < lx1) lx1 = wx; if (wy < ly1) ly1 = wy;
+                            if (wx + ww > lx2) lx2 = wx + ww; if (wy + wh > ly2) ly2 = wy + wh;
+                            if (qTokens.Length == 1 && wd["text"].ToString().ToLowerInvariant().Contains(qLow))
                                 matches.Add(new Dictionary<string, object> {
-                                    { "text", lineText }, { "x", lx1 }, { "y", ly1 }, { "w", lx2 - lx1 }, { "h", ly2 - ly1 },
-                                    { "cx", (lx1 + lx2) / 2 }, { "cy", (ly1 + ly2) / 2 }, { "isLine", true }
+                                    { "text", wd["text"] }, { "x", wx }, { "y", wy }, { "w", ww }, { "h", wh },
+                                    { "cx", wx + ww / 2 }, { "cy", wy + wh / 2 }, { "line", lineText }, { "exact", wd["text"].ToString().Equals(qLow, StringComparison.OrdinalIgnoreCase) }
                                 });
                         }
+                        // Tight multi-word phrase span matching (e.g. "Ask anything" -> exact 2-word bbox, not whole row!)
+                        if (qTokens.Length > 1 && wordList.Count >= qTokens.Length)
+                        {
+                            for (int i = 0; i <= wordList.Count - qTokens.Length; i++)
+                            {
+                                bool allMatch = true;
+                                for (int k = 0; k < qTokens.Length; k++)
+                                {
+                                    string wt = wordList[i + k]["text"].ToString().ToLowerInvariant();
+                                    if (!wt.Contains(qTokens[k])) { allMatch = false; break; }
+                                }
+                                if (allMatch)
+                                {
+                                    int px1 = int.MaxValue, py1 = int.MaxValue, px2 = int.MinValue, py2 = int.MinValue;
+                                    var spanText = new List<string>();
+                                    for (int k = 0; k < qTokens.Length; k++)
+                                    {
+                                        var swd = wordList[i + k];
+                                        int sx = Convert.ToInt32(swd["x"]), sy = Convert.ToInt32(swd["y"]);
+                                        int sw2 = Convert.ToInt32(swd["w"]), sh2 = Convert.ToInt32(swd["h"]);
+                                        if (sx < px1) px1 = sx; if (sy < py1) py1 = sy;
+                                        if (sx + sw2 > px2) px2 = sx + sw2; if (sy + sh2 > py2) py2 = sy + sh2;
+                                        spanText.Add(swd["text"].ToString());
+                                    }
+                                    matches.Add(new Dictionary<string, object> {
+                                        { "text", string.Join(" ", spanText) },
+                                        { "x", px1 }, { "y", py1 }, { "w", px2 - px1 }, { "h", py2 - py1 },
+                                        { "cx", (px1 + px2) / 2 }, { "cy", (py1 + py2) / 2 },
+                                        { "line", lineText }, { "isSpan", true }
+                                    });
+                                }
+                            }
+                        }
+                        else if (qLow.Length > 0 && matches.Count == 0 && lineText.ToLowerInvariant().Contains(qLow) && lx2 > lx1 && ly2 > ly1)
+                        {
+                            matches.Add(new Dictionary<string, object> {
+                                { "text", lineText }, { "x", lx1 }, { "y", ly1 }, { "w", lx2 - lx1 }, { "h", ly2 - ly1 },
+                                { "cx", (lx1 + lx2) / 2 }, { "cy", (ly1 + ly2) / 2 }, { "isLine", true }
+                            });
+                        }
                     }
-                    string fullText = parsed.ContainsKey("text") && parsed["text"] != null ? parsed["text"].ToString() : "";
-                    return new Dictionary<string, object> {
-                        { "ok", true },
-                        { "text", fullText.Length > 4000 ? fullText.Substring(0, 4000) : fullText },
-                        { "lineCount", linesObj != null ? linesObj.Count : 0 },
-                        { "matches", matches },
-                        { "regionX", rx }, { "regionY", ry }, { "regionW", rw }, { "regionH", rh }
-                    };
                 }
+                string fullText = parsed.ContainsKey("text") && parsed["text"] != null ? parsed["text"].ToString() : "";
+                return new Dictionary<string, object> {
+                    { "ok", true },
+                    { "text", fullText.Length > 4000 ? fullText.Substring(0, 4000) : fullText },
+                    { "lineCount", linesObj != null ? linesObj.Count : 0 },
+                    { "matches", matches },
+                    { "regionX", rx }, { "regionY", ry }, { "regionW", rw }, { "regionH", rh }
+                };
             }
             catch (Exception ex)
             {
@@ -2071,6 +2368,10 @@ namespace PcPilotHost
 
         private static Dictionary<string, object> CaptureIfChanged(string monitorSpec, int maxWidth, int quality, int threshold)
         {
+            string prot = CheckProtectedSurface();
+            if (prot != null)
+                return new Dictionary<string, object> { { "ok", true }, { "changed", false }, { "blocked", "protected_surface" } };
+
             Rectangle m = ResolveMonitor(monitorSpec);
             _hud.MoveToMonitor(m);
             using (var full = new Bitmap(m.Width, m.Height, PixelFormat.Format24bppRgb))

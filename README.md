@@ -12,19 +12,28 @@ Talk naturally to control your PC — open apps, switch windows, search files, c
 
 ## Why PC Pilot?
 
-| Feature | PC Pilot v1.2 | Cloud / Python Agents |
+| Feature | PC Pilot v1.3 | Cloud / Python Agents |
 | --- | --- | --- |
 | **Dependencies** | **0 npm packages, 0 Python/pip** (Node 22 + built-in `csc.exe`) | Heavy Python venv, Playwright, OpenCV |
-| **Native helper size** | **~96 KB release zip** (`pc_pilot_host.exe` 82 KB + GUI setup 15.5 KB) | Hundreds of MB |
-| **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD w/ clickable Mute & Stop, Guide arrows/circles/boxes, click ripple | None / raw mouse jump |
-| **Click grounding** | **4-tier:** UIA (`~50 ms`, `0 px`, + cursor-free `InvokePattern`/`ValuePattern`) -> SoM tags -> Vision -> `460x300` Zoom Crop -> Offline OCR | Single vision pass |
-| **HUD privacy** | `WDA_EXCLUDEFROMCAPTURE` (overlays never pollute screenshots) | Overlays block vision |
-| **Multi-monitor / DPI** | Per-Monitor DPI v2 + virtual desktop & negative coords | Often primary-only |
-| **Auto-verify** | Pre/post `LockBits` luminance diff + window delta after every click | Blindly assumes click worked |
-| **Action batching** | `batch_actions` chains steps with one screenshot at the end | Round-trip after every key |
-| **API key privacy** | Stored locally with user-only NTFS ACL (`~/.config/pc-pilot/env`) | Often cloud-proxied |
+| **Native helper size** | **~89.5 KB host + 15.5 KB GUI setup** | Hundreds of MB |
+| **Agent autonomy** | **`run_task`** continuous `observe → think → act → verify` loop w/ live voice interrupt | 1-step chatbot |
+| **Click & drag accuracy** | **4-tier:** UIA (`~50 ms`) → **Warm Offline OCR (`~274 ms`, multi-word span, 0 API cost)** → Vision w/ failover → Tiny-icon Zoom + Taskbar guard + grounded `drag_target` | Single slow vision pass |
+| **Visual presence** | Ghost cursor + Bezier trail, 14-bar dual-color waveform HUD w/ live `$` cost & clickable Mute/Stop, Guide arrows/boxes/circles | None / raw mouse jump |
+| **Safety & privacy** | Click-only HUD **Confirm/Cancel card**, password manager & password-field blackout, `WDA_EXCLUDEFROMCAPTURE`, user-only NTFS key ACL | Often cloud-proxied |
+| **Browser & audit** | Optional Chromium **CDP `<30 ms` tab switching** (`list_tabs`/`switch_tab`), local **JSONL session logs**, optional hard `$` cost cap | Blind clicks, no logs |
 
-## What's New in v1.2.0
+## What's New in v1.3.0
+
+- **Autonomous Agent Mode (`run_task`)** — executes multi-step goals (puzzles, research, navigation, drafting) in a continuous `observe → think → act → verify` loop with diff-based stuck-loop detection and instant voice/`2×Esc` interruption.
+- **Warm Offline OCR-First Clicking (`~274 ms`, 0 API cost)** — persistent pre-warmed WinRT OCR worker with tight multi-word phrase bounding boxes (`"Ask anything"`, `"New Conversation"`) promoted to Tier 1.5 before Vision.
+- **Grounded Dual-Point `drag_target`** — locates both start & destination items in one fast call with before/after diff verification (no more raw guessed drag coordinates).
+- **Fixed Taskbar Misclicks & Zoom Latency** — zoom crop now triggers only on genuinely tiny targets (`w < 75 && h < 75`), respects monitor `workArea`, and rejects accidental taskbar clicks (`verified: false`).
+- **Grounder Failover & Scroll Clamp** — `4.8 s` timeout + automatic failover (`gemini-3.1-flash-lite` → `gemini-3.5-flash-lite` → `gemini-flash-latest`) eliminates `15 s` high-demand hangs; `scroll` safely clamped to `1..15` notches.
+- **Safety Gates, Privacy Shield & Cost HUD** — click-only top-right **`Confirm / Cancel`** card (capture-excluded!), automatic password-manager & password-field capture blackout, live `$` cost readout on the HUD pill, optional `PC_PILOT_MAX_COST_USD` cap, and local JSONL audit logs in `%USERPROFILE%\.config\pc-pilot\logs\`.
+- **Optional Chromium CDP Tab Control** — `list_tabs` & `switch_tab` switch tabs in `<30 ms` when Chrome/Edge/ego exposes a debugging port (with OCR/vision fallback).
+- **Lean 23-tool Surface & Startup Noise Guard** — consolidated from 34 tools + `600 ms` mic warmup prevents boot-time noise hallucinations.
+
+## Previous Highlights (v1.2.0)
 
 - **Ghost Cursor + Glowing Bezier Trail** — true 32-bit per-pixel ARGB (`UpdateLayeredWindow`) AI pointer glides along a smooth cubic Bezier arc with a fading glow ribbon and rounded action pill (zero black fringes, and `point_at` never steals your real mouse).
 - **14-Bar Rolling Waveform HUD + Clickable Controls** — cyan bars for your mic input, violet bars for AI voice output, plus DPI-crisp non-focus-stealing **Mute** and **Stop** buttons docked on your active monitor.

@@ -1,6 +1,6 @@
 {
   "name": "pc-pilot",
-  "version": "1.2.0",
+  "version": "1.3.0",
   "description": "Lightweight, zero-dependency Windows live voice + vision desktop assistant powered by Gemini 4 Live, native Windows UI Automation, Set-of-Marks, ghost cursor, and offline Windows OCR.",
   "type": "module",
   "main": "pc-pilot.mjs",

@@ -6,7 +6,10 @@
   "main": "pc-pilot.mjs",
   "scripts": {
     "start": "node pc-pilot.mjs",
-    "check": "node --check pc-pilot.mjs"
+    "check": "node --check pc-pilot.mjs && node --check visionpsy/visionpsy-client.mjs && node --check visionpsy/eval-harness.mjs",
+    "test:visionpsy": "node --test visionpsy/visionpsy.test.mjs",
+    "visionpsy:dry-run": "node visionpsy/eval-harness.mjs --dry-run",
+    "visionpsy:serve": "node visionpsy/eval-harness.mjs --serve"
   },
   "engines": {
     "node": ">=22.0.0"

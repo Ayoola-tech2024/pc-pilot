@@ -18,3 +18,7 @@ env
 node_modules/
 Thumbs.db
 .DS_Store
+
+# Local VisionPsy2 GGUF model weights & captures
+visionpsy/models/
+*.gguf

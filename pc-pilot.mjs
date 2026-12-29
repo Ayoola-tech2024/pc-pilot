@@ -4,6 +4,11 @@ import os from "node:os";
 import readline from "node:readline";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import {
+  DEFAULT_VISIONPSY_BASE_URL,
+  DEFAULT_VISIONPSY_MODEL,
+  groundWithVisionPsy2,
+} from "./visionpsy/visionpsy-client.mjs";
 
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const HOST_EXE = path.join(DIR, "pc_pilot_host.exe");
@@ -17,7 +22,7 @@ function loadConfig() {
     const lines = fs.readFileSync(envFile, "utf8").split(/\r?\n/);
     for (const line of lines) {
       const m = line.match(
-        /^\s*(GEMINI_API_KEY|PC_PILOT_MODEL|PC_PILOT_GROUNDER|PC_PILOT_GROUNDER_FALLBACK|PC_PILOT_VOICE|PC_PILOT_BROWSER|PC_PILOT_LIVE_VISION|PC_PILOT_GHOST_CURSOR|PC_PILOT_MONITOR|PC_PILOT_OCR_FIRST|PC_PILOT_MAX_COST_USD|PC_PILOT_CDP_PORTS)\s*=\s*(.+?)\s*$/
+        /^\s*(GEMINI_API_KEY|PC_PILOT_MODEL|PC_PILOT_GROUNDER|PC_PILOT_GROUNDER_FALLBACK|PC_PILOT_VISION_PROVIDER|PC_PILOT_SCREENSHOT_ONLY|VISIONPSY_BASE_URL|VISIONPSY_MODEL|VISIONPSY_API_KEY|PC_PILOT_VOICE|PC_PILOT_BROWSER|PC_PILOT_LIVE_VISION|PC_PILOT_GHOST_CURSOR|PC_PILOT_MONITOR|PC_PILOT_OCR_FIRST|PC_PILOT_MAX_COST_USD|PC_PILOT_CDP_PORTS)\s*=\s*(.+?)\s*$/
       );
       if (m && !process.env[m[1]]) {
         process.env[m[1]] = m[2].replace(/^["']|["']$/g, "");
@@ -32,6 +37,11 @@ function loadConfig() {
 const apiKey = loadConfig();
 const VERSION = "1.5.0";
 const MODEL = process.env.PC_PILOT_MODEL || "gemini-4-live";
+const VISION_PROVIDER = (process.env.PC_PILOT_VISION_PROVIDER || "gemini").toLowerCase();
+const SCREENSHOT_ONLY = (process.env.PC_PILOT_SCREENSHOT_ONLY || "false").toLowerCase() === "true";
+const VISIONPSY_BASE_URL = process.env.VISIONPSY_BASE_URL || DEFAULT_VISIONPSY_BASE_URL;
+const VISIONPSY_MODEL = process.env.VISIONPSY_MODEL || DEFAULT_VISIONPSY_MODEL;
+const VISIONPSY_API_KEY = process.env.VISIONPSY_API_KEY || "EMPTY";
 const GROUNDER_MODELS = [
   process.env.PC_PILOT_GROUNDER || "gemini-3.1-flash-lite",
   process.env.PC_PILOT_GROUNDER_FALLBACK || "gemini-3.5-flash-lite",
@@ -41,7 +51,7 @@ const VOICE = process.env.PC_PILOT_VOICE || "Aoede";
 let liveVision = (process.env.PC_PILOT_LIVE_VISION || "true").toLowerCase() !== "false";
 const ghostCursor = (process.env.PC_PILOT_GHOST_CURSOR || "true").toLowerCase() !== "false";
 const defaultMonitor = process.env.PC_PILOT_MONITOR || "active";
-const ocrFirst = (process.env.PC_PILOT_OCR_FIRST || "true").toLowerCase() !== "false";
+const ocrFirst = !SCREENSHOT_ONLY && (process.env.PC_PILOT_OCR_FIRST || "true").toLowerCase() !== "false";
 const maxCostUsd = Number(process.env.PC_PILOT_MAX_COST_USD || 0); // 0 = unlimited
 const cdpPorts = (process.env.PC_PILOT_CDP_PORTS || "9222,9223,9229")
   .split(",")
@@ -556,6 +566,14 @@ async function callGeminiJson(parts, schema, { thinkingBudget = 0, timeoutMs = 4
 }
 
 async function groundBox(jpegBase64, description, { allowTaskbar = false } = {}) {
+  if (VISION_PROVIDER === "visionpsy2") {
+    return groundWithVisionPsy2(jpegBase64, description, {
+      allowTaskbar,
+      baseUrl: VISIONPSY_BASE_URL,
+      model: VISIONPSY_MODEL,
+      apiKey: VISIONPSY_API_KEY,
+    });
+  }
   const hint = allowTaskbar
     ? ""
     : " IMPORTANT: Do NOT pick icons on the bottom Windows taskbar unless the user explicitly asked for the taskbar or Start menu.";
@@ -635,9 +653,9 @@ async function resolveTarget(target, label = "", monitor = defaultMonitor, { sha
   const allowTaskbar = mentionsTaskbar(`${label} ${target}`);
   const workH = (screenInfo.monitors?.[0]?.workH) || 1020;
 
-  // Tier 1: Native Windows UI Automation
+  // Tier 1: Native Windows UI Automation (disabled in strict screenshot-only mode)
   const uiaQuery = (label || (target.length <= 28 ? target : "")).trim();
-  if (uiaQuery) {
+  if (!SCREENSHOT_ONLY && uiaQuery) {
     const t0 = Date.now();
     const uia = await callHost("uia_find", { query: uiaQuery }, 1800);
     if (uia.ok && uia.found && uia.score >= 85 && (allowTaskbar || uia.cy < workH)) {

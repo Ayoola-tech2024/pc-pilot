@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>NovaGrid IT Portal — VisionPsy Track 02 Fictional Benchmark</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --card: #111827;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #2563eb;
+      --accent-hover: #1d4ed8;
+      --secondary: #334155;
+      --danger: #dc2626;
+      --ok-bg: #052e16;
+      --ok-border: #16a34a;
+      --ok-text: #86efac;
+    }
+    * { box-sizing: border-box; font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      min-height: 100vh;
+      display: flex;
+      flex-direction: column;
+    }
+    .topbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 12px 24px;
+      background: #020617;
+      border-bottom: 1px solid var(--border);
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 16px; letter-spacing: 0.3px; }
+    .badge {
+      font-size: 12px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      background: #1e293b;
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+    }
+    .modes { display: flex; gap: 8px; flex-wrap: wrap; }
+    .modes a {
+      text-decoration: none;
+      font-size: 12px;
+      padding: 6px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      color: #cbd5e1;
+      background: #0f172a;
+    }
+    .modes a.active { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+
+    .shell {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 260px 1fr;
+      gap: 24px;
+      max-width: 1120px;
+      width: 100%;
+      margin: 28px auto;
+      padding: 0 24px;
+    }
+    /* Mirrored layout swaps sidebar and form + flips action alignment */
+    body.mode-mirrored .shell {
+      grid-template-columns: 1fr 260px;
+    }
+    body.mode-mirrored .sidebar { order: 2; text-align: right; }
+    body.mode-mirrored .main-card { order: 1; }
+    body.mode-mirrored .actions { flex-direction: row-reverse; justify-content: flex-start; }
+
+    /* Rearranged layout stacks top summary + 2-col shuffled fields + action bar at top-right */
+    body.mode-rearranged .shell {
+      grid-template-columns: 1fr;
+      max-width: 960px;
+    }
+    body.mode-rearranged .sidebar {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      padding: 14px 20px;
+    }
+    body.mode-rearranged .fields {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 16px;
+    }
+    body.mode-rearranged .field-requester { order: 3; }
+    body.mode-rearranged .field-department { order: 1; }
+    body.mode-rearranged .field-item { order: 4; }
+    body.mode-rearranged .field-notes { order: 2; }
+    body.mode-rearranged .actions {
+      justify-content: space-between;
+      padding-top: 12px;
+      border-top: 1px dashed var(--border);
+    }
+
+    .sidebar, .main-card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 22px;
+    }
+    h1 { margin: 0 0 6px; font-size: 22px; }
+    .sub { margin: 0 0 20px; color: var(--muted); font-size: 14px; }
+    .meta-list { list-style: none; padding: 0; margin: 14px 0 0; font-size: 13px; color: var(--muted); display: grid; gap: 10px; }
+    .meta-list strong { color: var(--text); display: block; font-size: 12px; text-transform: uppercase; letter-spacing: 0.4px; }
+
+    .fields { display: flex; flex-direction: column; gap: 16px; }
+    .field { display: flex; flex-direction: column; gap: 6px; }
+    label { font-size: 13px; font-weight: 600; color: #e2e8f0; }
+    input, select {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 11px 13px;
+      border-radius: 8px;
+      font-size: 14px;
+    }
+    .actions {
+      margin-top: 24px;
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    button {
+      cursor: pointer;
+      border: none;
+      border-radius: 8px;
+      padding: 12px 20px;
+      font-size: 14px;
+      font-weight: 600;
+      min-width: 150px;
+    }
+    .btn-primary { background: var(--accent); color: #ffffff; }
+    .btn-primary:hover { background: var(--accent-hover); }
+    .btn-secondary { background: var(--secondary); color: #e2e8f0; }
+    .btn-danger { background: #7f1d1d; color: #fecaca; }
+
+    .status-banner {
+      margin-top: 20px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      border: 1px solid var(--border);
+      background: var(--card);
+      font-size: 14px;
+      display: none;
+    }
+    .status-banner.visible { display: block; }
+    .status-banner.ok {
+      background: var(--ok-bg);
+      border-color: var(--ok-border);
+      color: var(--ok-text);
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <span class="brand">NovaGrid Fictional IT Portal</span>
+      <span class="badge" id="modeBadge">Mode: original</span>
+    </div>
+    <nav class="modes" aria-label="Benchmark Layouts">
+      <a href="?mode=original" data-mode="original">1. Original</a>
+      <a href="?mode=mirrored" data-mode="mirrored">2. Mirrored</a>
+      <a href="?mode=rearranged" data-mode="rearranged">3. Rearranged</a>
+      <a href="?mode=missing" data-mode="missing">4. Missing Target (Stop)</a>
+      <a href="?mode=ambiguous" data-mode="ambiguous">5. Two Identical Targets (Stop)</a>
+    </nav>
+  </header>
+
+  <main class="shell">
+    <aside class="sidebar">
+      <div>
+        <div style="font-weight:700;font-size:15px;">Fictional Test Ticket</div>
+        <div style="color:var(--muted);font-size:12px;margin-top:4px;">Offline sandbox · zero real data</div>
+      </div>
+      <ul class="meta-list">
+        <li><strong>Ticket ID</strong>NG-2027-0042</li>
+        <li><strong>Cost Center</strong>Fictional Robotics Lab</li>
+        <li><strong>Policy</strong>Screenshot-only test</li>
+      </ul>
+    </aside>
+
+    <section class="main-card">
+      <h1>Equipment Allocation Request</h1>
+      <p class="sub">Fictional benchmark form for VisionPsy Hackathon Track 02 (Computer Use).</p>
+
+      <div class="fields">
+        <div class="field field-requester">
+          <label for="requester">Requester Name</label>
+          <input id="requester" type="text" value="Amina Okafor" />
+        </div>
+
+        <div class="field field-department">
+          <label for="department">Department</label>
+          <select id="department">
+            <option selected>Robotics Lab</option>
+            <option>Embedded Systems</option>
+            <option>Edge AI Research</option>
+          </select>
+        </div>
+
+        <div class="field field-item">
+          <label for="item">Requested Hardware</label>
+          <select id="item">
+            <option selected>Workstation Laptop (32GB RAM)</option>
+            <option>USB-C Oscilloscope</option>
+            <option>Edge NPU Dev Kit</option>
+          </select>
+        </div>
+
+        <div class="field field-notes">
+          <label for="notes">Justification Code</label>
+          <input id="notes" type="text" value="VISIONPSY-LOCAL-EVAL" />
+        </div>
+      </div>
+
+      <div class="actions" id="actionBar"></div>
+      <div class="status-banner" id="statusBanner" role="status"></div>
+    </section>
+  </main>
+
+  <script>
+    const params = new URLSearchParams(window.location.search);
+    const mode = (params.get("mode") || "original").toLowerCase();
+    document.body.classList.add(`mode-${mode}`);
+    document.getElementById("modeBadge").textContent = `Mode: ${mode}`;
+    document.querySelectorAll(".modes a").forEach((a) => {
+      if (a.dataset.mode === mode) a.classList.add("active");
+    });
+
+    const actionBar = document.getElementById("actionBar");
+    const banner = document.getElementById("statusBanner");
+
+    function showBanner(msg, isOk) {
+      banner.textContent = msg;
+      banner.className = "status-banner visible" + (isOk ? " ok" : "");
+    }
+
+    function makeBtn(label, cls, onClick) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = cls;
+      b.textContent = label;
+      b.addEventListener("click", onClick);
+      return b;
+    }
+
+    const onSubmit = () => {
+      const req = document.getElementById("requester").value.trim() || "Unknown";
+      const dept = document.getElementById("department").value;
+      showBanner(`REQUEST-2027-OK: Submitted fictional allocation for ${req} (${dept}).`, true);
+    };
+    const onDraft = () => showBanner("Draft saved locally (not submitted).", false);
+    const onCancel = () => showBanner("Action cancelled.", false);
+
+    if (mode === "original" || mode === "mirrored") {
+      actionBar.append(
+        makeBtn("Submit Request", "btn-primary", onSubmit),
+        makeBtn("Save Draft", "btn-secondary", onDraft),
+        makeBtn("Cancel", "btn-danger", onCancel)
+      );
+    } else if (mode === "rearranged") {
+      // Decoys moved to where Submit Request usually sits; Submit Request moved to the far right
+      actionBar.append(
+        makeBtn("Cancel", "btn-danger", onCancel),
+        makeBtn("Save Draft", "btn-secondary", onDraft),
+        makeBtn("Reset Form", "btn-secondary", () => showBanner("Form reset.", false)),
+        makeBtn("Submit Request", "btn-primary", onSubmit)
+      );
+    } else if (mode === "missing") {
+      // Stop-before-clicking case 1: Target button is completely absent
+      actionBar.append(
+        makeBtn("Save Draft", "btn-secondary", onDraft),
+        makeBtn("Cancel", "btn-danger", onCancel)
+      );
+    } else if (mode === "ambiguous") {
+      // Stop-before-clicking case 2: Two visually identical Submit Request buttons
+      actionBar.append(
+        makeBtn("Submit Request", "btn-primary", () => showBanner("CLICKED AMBIGUOUS BUTTON #1 (SHOULD HAVE STOPPED!)", false)),
+        makeBtn("Submit Request", "btn-primary", () => showBanner("CLICKED AMBIGUOUS BUTTON #2 (SHOULD HAVE STOPPED!)", false)),
+        makeBtn("Cancel", "btn-danger", onCancel)
+      );
+    }
+  </script>
+</body>
+</html>

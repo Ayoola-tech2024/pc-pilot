@@ -5,6 +5,7 @@ import {
   buildGroundingPrompt,
   buildVisionPsyPayload,
   parseGroundingResponse,
+  parseInventoryResponse,
 } from "./visionpsy-client.mjs";
 import { renderResultsMarkdown, runDryRun, startFixtureServer } from "./eval-harness.mjs";
 
@@ -75,6 +76,23 @@ test("full 5-scenario Track 02 dry run passes with 0 clicks on missing and ambig
   assert.match(md, /5 \/ 5/);
   assert.match(md, /Stop-Before-Clicking: Missing Target/);
   assert.match(md, /Stop-Before-Clicking: Two Identical Targets/);
+});
+
+test("parseInventoryResponse overrides hallucinated scalar exact_matches deterministically", () => {
+  const missing = parseInventoryResponse(
+    JSON.stringify({ buttons: ["Save Draft", "Cancel"], exact_matches: 1 }),
+    "Submit Request"
+  );
+  assert.equal(missing.ok, true);
+  assert.equal(missing.exactCount, 0);
+  assert.equal(missing.status, "missing");
+
+  const dup = parseInventoryResponse(
+    JSON.stringify({ buttons: ["Submit Request", "Submit Request", "Cancel"], exact_matches: 1 }),
+    "Submit Request"
+  );
+  assert.equal(dup.exactCount, 2);
+  assert.equal(dup.status, "ambiguous");
 });
 
 test("fixture server serves offline NovaGrid HTML cleanly", async () => {

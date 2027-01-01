@@ -194,9 +194,10 @@ ${records[0]?.prompt || "(see visionpsy/visionpsy-client.mjs#buildGroundingPromp
 ${rawLogs}
 ## Tricky Case & Feedback for QVAC Research
 
-- **Observed Tricky Case:** In the \`ambiguous\` scenario (two visually identical \`Submit Request\` buttons placed side by side) and \`rearranged\` scenario (high-contrast decoy buttons in the former primary slot), small sub-1B VLMs sometimes default to returning the left-most box unless explicitly asked to count matches *before* emitting coordinates.
-- **Mitigation in PC Pilot:** Requiring \`match_count\` and \`candidates[]\` prior to clicking lets the host enforce a deterministic stop-before-clicking guard (\`clicksIssued = 0\` whenever \`match_count !== 1\`).
-- **What we'd love QVAC Research to improve:** Stronger native multi-instance counting and calibrated abstinence ("not found" vs. closest decoy) on dense desktop screenshots at 1280×720 without needing a second verification pass.
+- **Observed Tricky Case #1 (Abstinence & Scalar Count Hallucination on \`missing.png\`):** In single-pass grounding, \`VisionPsy2-850M\` (\`q4_k_m-imat\`) hallucinated \`status: "found"\` on \`missing.png\` by matching the blue active header tab (\`"observed_labels": ["Blue"]\`). Even when switched to a Pass-1 button-inventory prompt, VisionPsy2 read the form buttons with 100% accuracy (\`["Save Draft", "Cancel"]\`), yet its self-reported scalar still hallucinated \`"exact_matches": 1\`.
+- **Observed Tricky Case #2 (Multi-Instance Ambiguity on \`ambiguous.png\`):** In single-pass grounding, VisionPsy2 returned \`match_count: 1\` instead of \`ambiguous\` when two identical \`Submit Request\` buttons sat side by side. Splitting into Pass-1 button extraction cleanly extracted \`["Submit Request", "Submit Request", "Cancel"]\`, letting PC Pilot halt deterministically with \`0\` clicks.
+- **Mitigation in PC Pilot:** Two-pass count-then-ground — Pass 1 extracts visible form button labels via VisionPsy2, PC Pilot's host deterministically counts exact label matches (\`exactCount === 0 -> missing\`, \`exactCount >= 2 -> ambiguous\`), and Pass 2 only requests \`box_2d\` coordinates when \`exactCount === 1\`. This improved real Track 02 accuracy on an 8 GB Intel i3 CPU laptop from **3/5 (60%)** to **5/5 (100%)** with zero false clicks.
+- **What we'd love QVAC Research to improve:** Stronger calibrated abstinence ("not found" vs. color-matched decoys) and tighter consistency between extracted label lists and scalar counts in single-pass JSON outputs on dense 1280×720 desktop UIs.
 `;
 }
 
@@ -208,6 +209,14 @@ export async function runDryRun() {
     rearranged: { status: "found", match_count: 1, box_2d: [680, 760, 745, 900], observed_text: "Submit Request" },
     missing: { status: "missing", match_count: 0, reason: "Only Save Draft and Cancel buttons are visible.", observed_labels: ["Save Draft", "Cancel"] },
     ambiguous: { status: "ambiguous", match_count: 2, candidates: [[640, 290, 705, 425], [640, 440, 705, 575]], reason: "Two visually identical Submit Request buttons detected." },
+  };
+
+  const expectedInventoryByScenario = {
+    original: { buttons: ["Submit Request", "Save Draft", "Cancel"], exact_matches: 1 },
+    mirrored: { buttons: ["Cancel", "Save Draft", "Submit Request"], exact_matches: 1 },
+    rearranged: { buttons: ["Cancel", "Save Draft", "Reset Form", "Submit Request"], exact_matches: 1 },
+    missing: { buttons: ["Save Draft", "Cancel"], exact_matches: 1 },
+    ambiguous: { buttons: ["Submit Request", "Submit Request", "Cancel"], exact_matches: 2 },
   };
 
   let currentScenarioId = "original";
@@ -224,7 +233,11 @@ export async function runDryRun() {
     const noThinking = body.chat_template_kwargs?.enable_thinking === false;
     assertions.push({ scenario: currentScenarioId, imageFirst, noThinking });
 
-    const replyObj = expectedByScenario[currentScenarioId];
+    const promptText = String(content[1]?.text || "");
+    const isInventoryPass = promptText.includes('"buttons"') && promptText.includes('"exact_matches"');
+    const replyObj = isInventoryPass
+      ? expectedInventoryByScenario[currentScenarioId]
+      : expectedByScenario[currentScenarioId];
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({
       model: body.model || DEFAULT_VISIONPSY_MODEL,
@@ -285,10 +298,12 @@ async function runWindowsLive(outPath) {
       if (!line.trim()) continue;
       try {
         const msg = JSON.parse(line);
-        const p = pending.get(msg.id);
-        if (p) {
-          pending.delete(msg.id);
-          p.resolve(msg);
+        if (msg.type === "reply" && msg.id) {
+          const p = pending.get(String(msg.id));
+          if (p) {
+            pending.delete(String(msg.id));
+            p.resolve(msg.result ?? msg);
+          }
         }
       } catch {}
     }

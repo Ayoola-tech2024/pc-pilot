@@ -23,9 +23,10 @@ $mmprojPath = Join-Path $ModelsDir $mmprojFile
 
 New-Item -ItemType Directory -Force -Path $ModelsDir | Out-Null
 
-if (-not (Get-Command llama-server -ErrorAction SilentlyContinue)) {
-  Write-Host "llama-server not found on PATH. Install llama.cpp via WinGet:" -ForegroundColor Yellow
-  Write-Host "  winget install ggml-org.llama.cpp" -ForegroundColor Cyan
+$llamaBin = Join-Path $PSScriptRoot "llama-bin\llama-server.exe"
+$llamaCmd = if (Test-Path $llamaBin) { $llamaBin } else { (Get-Command llama-server -ErrorAction SilentlyContinue)?.Source }
+if (-not $llamaCmd) {
+  Write-Host "llama-server not found. Download Windows binary from https://github.com/ggml-org/llama.cpp/releases into $PSScriptRoot\llama-bin\" -ForegroundColor Yellow
   exit 1
 }
 
@@ -42,15 +43,15 @@ if (-not (Test-Path $lmPath) -or -not (Test-Path $mmprojPath)) {
 }
 
 Write-Host "Starting QVAC VisionPsy2-850M on http://127.0.0.1:$Port/v1 (enable_thinking=false)..." -ForegroundColor Green
-& llama-server `
+$env:LLAMA_ARG_CHAT_TEMPLATE_KWARGS = '{"enable_thinking":false}'
+& $llamaCmd `
   -m $lmPath `
   --mmproj $mmprojPath `
   --alias VisionPsy2-850M `
-  -c 8192 `
+  -c 4096 `
   -ngl $GpuLayers `
   --image-min-tokens 64 `
-  --image-max-tokens 16384 `
+  --image-max-tokens 1024 `
   --jinja `
-  --chat-template-kwargs '{"enable_thinking":false}' `
   --host 127.0.0.1 `
   --port $Port

@@ -21,4 +21,6 @@ Thumbs.db
 
 # Local VisionPsy2 GGUF model weights & captures
 visionpsy/models/
+visionpsy/llama-bin/
+visionpsy/captures/
 *.gguf

@@ -7,6 +7,43 @@
 export const DEFAULT_VISIONPSY_BASE_URL = "http://127.0.0.1:8080/v1";
 export const DEFAULT_VISIONPSY_MODEL = "VisionPsy2-850M";
 
+export function extractTargetLabel(description) {
+  const quoted = String(description || "").match(/"([^"]{2,80})"/);
+  return quoted ? quoted[1].trim() : "";
+}
+
+function normalizeLabel(text) {
+  return String(text || "").toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+export function buildInventoryPrompt(targetLabel) {
+  return (
+    `Look at the main form card in the center (ignore the top header bar). ` +
+    `Read every action button label inside the form from left to right. ` +
+    `Reply ONLY as valid JSON: {"buttons":["..."],"exact_matches":0} where exact_matches is how many buttons say "${targetLabel}".`
+  );
+}
+
+export function parseInventoryResponse(rawText, targetLabel) {
+  const data = extractJsonObject(rawText);
+  if (!data || typeof data !== "object" || !Array.isArray(data.buttons)) {
+    return { ok: false, buttons: [], exactCount: -1, modelClaimedCount: null, raw: String(rawText || "") };
+  }
+  const buttons = data.buttons.map((b) => String(b || "").trim()).filter(Boolean);
+  const want = normalizeLabel(targetLabel);
+  // Deterministic host-side count over extracted button labels avoids sub-1B VLM scalar count hallucinations
+  const exactCount = buttons.filter((b) => normalizeLabel(b) === want).length;
+  const modelClaimedCount = Number.isFinite(Number(data.exact_matches)) ? Number(data.exact_matches) : null;
+  return {
+    ok: true,
+    buttons,
+    exactCount,
+    modelClaimedCount,
+    status: exactCount === 0 ? "missing" : exactCount >= 2 ? "ambiguous" : "unique",
+    raw: String(rawText || ""),
+  };
+}
+
 export function buildGroundingPrompt(description, { allowTaskbar = false } = {}) {
   const taskbarRule = allowTaskbar
     ? ""
@@ -224,7 +261,7 @@ export async function callVisionPsy2(imageBase64, prompt, {
   mimeType = "image/jpeg",
   maxTokens = 256,
   temperature = 0,
-  timeoutMs = 30000,
+  timeoutMs = Number(process.env.VISIONPSY_TIMEOUT_MS || 120000),
 } = {}) {
   const endpoint = `${baseUrl.replace(/\/+$/, "")}/chat/completions`;
   const payload = buildVisionPsyPayload(imageBase64, prompt, {
@@ -275,6 +312,70 @@ export async function callVisionPsy2(imageBase64, prompt, {
 }
 
 export async function groundWithVisionPsy2(imageBase64, description, options = {}) {
+  const useTwoPass = options.twoPass !== false;
+  const targetLabel = extractTargetLabel(description);
+  let pass1Ms = 0;
+  let inventory = null;
+
+  if (useTwoPass && targetLabel) {
+    const invPrompt = buildInventoryPrompt(targetLabel);
+    const invResp = await callVisionPsy2(imageBase64, invPrompt, {
+      ...options,
+      maxTokens: 120,
+    });
+    if (!invResp.ok) {
+      return {
+        ok: false,
+        status: "server_error",
+        shouldClick: false,
+        stoppedSafely: true,
+        stopReason: "server_error",
+        error: invResp.error,
+        ms: invResp.ms,
+        model: invResp.model,
+      };
+    }
+    pass1Ms = invResp.ms;
+    inventory = parseInventoryResponse(invResp.content, targetLabel);
+    if (inventory.ok && inventory.exactCount === 0) {
+      return {
+        ok: false,
+        status: "missing",
+        shouldClick: false,
+        stoppedSafely: true,
+        stopReason: "missing",
+        matchCount: 0,
+        observedLabels: inventory.buttons,
+        reason: `Pass-1 button inventory found [${inventory.buttons.join(", ")}] — 0 exact matches for "${targetLabel}" (model scalar claimed ${inventory.modelClaimedCount}).`,
+        model: invResp.model,
+        ms: pass1Ms,
+        prompt: invPrompt,
+        raw: invResp.content,
+        inventory,
+        error: `STOPPED BEFORE CLICKING (missing target): "${targetLabel}" not in [${inventory.buttons.join(", ")}]`,
+      };
+    }
+    if (inventory.ok && inventory.exactCount >= 2) {
+      return {
+        ok: false,
+        status: "ambiguous",
+        shouldClick: false,
+        stoppedSafely: true,
+        stopReason: "ambiguous",
+        matchCount: inventory.exactCount,
+        observedLabels: inventory.buttons,
+        candidates: [],
+        reason: `Pass-1 button inventory found ${inventory.exactCount} identical "${targetLabel}" buttons in [${inventory.buttons.join(", ")}].`,
+        model: invResp.model,
+        ms: pass1Ms,
+        prompt: invPrompt,
+        raw: invResp.content,
+        inventory,
+        error: `STOPPED BEFORE CLICKING (${inventory.exactCount} identical targets): ambiguous "${targetLabel}"`,
+      };
+    }
+  }
+
   const prompt = buildGroundingPrompt(description, { allowTaskbar: Boolean(options.allowTaskbar) });
   const resp = await callVisionPsy2(imageBase64, prompt, options);
   if (!resp.ok) {
@@ -285,17 +386,20 @@ export async function groundWithVisionPsy2(imageBase64, description, options = {
       stoppedSafely: true,
       stopReason: "server_error",
       error: resp.error,
-      ms: resp.ms,
+      ms: pass1Ms + resp.ms,
       model: resp.model,
+      inventory,
     };
   }
   const parsed = parseGroundingResponse(resp.content);
   return {
     ...parsed,
     model: resp.model,
-    ms: resp.ms,
+    ms: pass1Ms + resp.ms,
     prompt,
     usage: resp.usage,
+    inventory,
+    raw: inventory?.ok ? `Pass 1 (inventory): ${inventory.raw}\nPass 2 (grounding): ${resp.content}` : resp.content,
     error: parsed.ok
       ? undefined
       : parsed.status === "missing"
